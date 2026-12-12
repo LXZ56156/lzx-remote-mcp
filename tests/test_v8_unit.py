@@ -293,6 +293,76 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             await dummy_pipe.aclose()
             dummy_pool.close_all()
 
+    async def test_audit_search_and_move_fixes(self) -> None:
+        from fastmcp import FastMCP
+        from gateway.core_tools import register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.shell_pool import ConPTYShellPool
+
+        mcp = FastMCP("ut_search_move_fixes")
+        dummy_pool = ConPTYShellPool()
+        dummy_pipe = ImagePipeline(public_base_url="https://example.invalid", upload_token="")
+        register_core_tools(mcp, shell_pool=dummy_pool, image_pipeline=dummy_pipe)
+        try:
+            with tempfile.TemporaryDirectory(prefix="lzx_ut_search_move_") as td:
+                root = Path(td)
+                (root / "a.py").write_text("line1\n--max-count=10\nline3\n", encoding="utf-8")
+                (root / "b.py").write_text("alpha\nbeta\n", encoding="utf-8")
+
+                # 1. rg handles leading-dash pattern with '--' separator
+                r_dash = await mcp.call_tool(
+                    "search_files",
+                    {"root": str(root), "pattern": "--max-count", "mode": "content", "literal": True},
+                )
+                d_dash = json.loads(r_dash.content[0].text)
+                self.assertTrue(d_dash["ok"], d_dash)
+                self.assertEqual(d_dash["count"], 1)
+
+                # 2. rg context_lines counts true match lines separately from line_count
+                r_ctx = await mcp.call_tool(
+                    "search_files",
+                    {"root": str(root), "pattern": "--max-count", "mode": "content", "literal": True, "context_lines": 1},
+                )
+                d_ctx = json.loads(r_ctx.content[0].text)
+                self.assertTrue(d_ctx["ok"], d_ctx)
+                self.assertEqual(d_ctx["count"], 1)
+                self.assertEqual(d_ctx["line_count"], 3)
+
+                # 3. fd auto-globs leading '*' pattern and does not falsely mark truncated when count == max_results
+                r_glob = await mcp.call_tool(
+                    "search_files",
+                    {"root": str(root), "pattern": "*.py", "mode": "files", "max_results": 2},
+                )
+                d_glob = json.loads(r_glob.content[0].text)
+                self.assertTrue(d_glob["ok"], d_glob)
+                self.assertEqual(d_glob["count"], 2)
+                self.assertFalse(d_glob["truncated"], d_glob)
+
+                # 4. fd invalid regex returns ok=False (rc != 0)
+                r_bad_fd = await mcp.call_tool(
+                    "search_files",
+                    {"root": str(root), "pattern": "[unclosed", "mode": "files"},
+                )
+                d_bad_fd = json.loads(r_bad_fd.content[0].text)
+                self.assertFalse(d_bad_fd["ok"], d_bad_fd)
+
+                # 5. move migrates observed/undo state and clears old key
+                src_f = root / "orig.txt"
+                dst_f = root / "moved.txt"
+                await mcp.call_tool("write_or_edit_file", {"path": str(src_f), "mode": "write", "content": "v1\n", "verify": False})
+                await mcp.call_tool("write_or_edit_file", {"path": str(src_f), "mode": "edit", "old_text": "v1", "new_text": "v2", "verify": False})
+                r_mv = await mcp.call_tool("write_or_edit_file", {"path": str(src_f), "mode": "move", "destination": str(dst_f), "verify": False})
+                self.assertTrue(json.loads(r_mv.content[0].text)["ok"])
+                # Undo on old path must fail (no stale undo), undo on moved path must restore v1
+                r_old_undo = await mcp.call_tool("write_or_edit_file", {"path": str(src_f), "mode": "undo", "verify": False})
+                self.assertFalse(json.loads(r_old_undo.content[0].text)["ok"])
+                r_new_undo = await mcp.call_tool("write_or_edit_file", {"path": str(dst_f), "mode": "undo", "verify": False})
+                self.assertTrue(json.loads(r_new_undo.content[0].text)["ok"])
+                self.assertEqual(dst_f.read_text(encoding="utf-8"), "v1\n")
+        finally:
+            await dummy_pipe.aclose()
+            dummy_pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1517,12 +1517,22 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                         "ok": False,
                         "path": str(dst_path),
                         "error": "Access denied: .secrets directory is protected by LZX security policy.",
-                    }
+                    }, False
                 dst_prot_err = _is_protected_write_path(dst_path)
                 if dst_prot_err:
                     return {"ok": False, "path": str(dst_path), "error": dst_prot_err}, False
                 dst_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(p), str(dst_path))
+                dst_key = str(dst_path.resolve(strict=False))
+                with _STATE_LOCK:
+                    old_obs = _OBSERVED_FILES.pop(resolved_key, None)
+                    if old_obs is not None:
+                        _OBSERVED_FILES[dst_key] = old_obs
+                    else:
+                        _OBSERVED_FILES.pop(dst_key, None)
+                    old_undo = _UNDO_HISTORY.pop(resolved_key, None)
+                    if old_undo is not None:
+                        _UNDO_HISTORY[dst_key] = old_undo
                 return {"ok": True, "mode": "move", "source": str(p), "destination": str(dst_path)}, False
 
             if mode == "undo":
@@ -1792,19 +1802,27 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             # Place security/noise exclusions AFTER user --glob (ripgrep last-match-wins)
             for skip_d in sorted(TREE_SKIP_DIRS):
                 cmd.extend(["--glob", f"!{skip_d}", "--glob", f"!**/{skip_d}/**"])
-            cmd.extend([pattern, str(root_path)])
+            cmd.extend(["--", pattern, str(root_path)])
             rc, out_txt, err_txt = await _run_subprocess_async(cmd, timeout=20.0)
             lines = out_txt.splitlines()
             line_cap = max_results * (1 + 2 * context_lines) if context_lines > 0 else max_results
             line_cap = min(line_cap, 1500)
-            return {
+            out_lines = lines[:line_cap]
+            res_rg: dict[str, Any] = {
                 "ok": rc in (0, 1),
                 "engine": "rg",
-                "count": min(len(lines), line_cap),
+                "count": (
+                    sum(1 for ln in out_lines if re.match(r"^(?:(?:[A-Za-z]:)?[^:\n]+:)?\d+:", ln))
+                    if context_lines > 0
+                    else len(out_lines)
+                ),
                 "truncated": len(lines) > line_cap,
-                "matches": lines[:line_cap],
+                "matches": out_lines,
                 "stderr": err_txt.strip() or None,
             }
+            if context_lines > 0:
+                res_rg["line_count"] = len(out_lines)
+            return res_rg
 
         if mode == "files" and fd:
             extra: list[str] = ["--ignore-case" if ignore_case else "--case-sensitive"]
@@ -1812,16 +1830,31 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 extra.append("--hidden")
             for skip_d in sorted(TREE_SKIP_DIRS):
                 extra.extend(["--exclude", skip_d])
-            if glob and pattern.strip() in ("", "*", ".*"):
-                cmd = [fd, "--glob", *extra, "--max-results", str(max_results), glob, str(root_path)]
+            auto_glob = (
+                pattern.strip()
+                if (not glob and not literal and pattern.strip().startswith("*"))
+                else None
+            )
+            if (glob and pattern.strip() in ("", "*", ".*")) or auto_glob:
+                effective_glob = glob or auto_glob
+                cmd = [
+                    fd,
+                    "--glob",
+                    *extra,
+                    "--max-results",
+                    str(max_results + 1),
+                    "--",
+                    str(effective_glob),
+                    str(root_path),
+                ]
                 post_glob = False
             else:
                 cmd = [fd, *extra]
                 if not glob:
-                    cmd.extend(["--max-results", str(max_results)])
+                    cmd.extend(["--max-results", str(max_results + 1)])
                 if literal and pattern:
                     cmd.append("--fixed-strings")
-                cmd.extend([pattern or ".", str(root_path)])
+                cmd.extend(["--", pattern or ".", str(root_path)])
                 post_glob = bool(glob)
             rc, out_txt, err_txt = await _run_subprocess_async(cmd, timeout=15.0)
             lines = out_txt.splitlines()
@@ -1838,9 +1871,10 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 truncated = len(filtered) > max_results
                 lines = filtered[:max_results]
             else:
-                truncated = len(lines) >= max_results
+                truncated = len(lines) > max_results
+                lines = lines[:max_results]
             return {
-                "ok": rc in (0, 1),
+                "ok": rc == 0,
                 "engine": "fd",
                 "count": len(lines),
                 "truncated": truncated,

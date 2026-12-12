@@ -143,3 +143,6 @@
     - `gateway/shell_pool.py`：超时 `hint` 补齐 `raw_stdin=True` 与 `interrupt=True` 提示；`command=""` 轮询完成分支显式标注 `incremental: false` 并在存在前置轮询偏移时附带 `delta_output` 增量尾段（保留完整 `output` 兼容 E2E）；`raw_stdin=True` 退出完成分支将 `elapsed_ms` 改为本次输入响应耗时并新增 `command_elapsed_ms` 记录整段交互进程总时长。
     - `gateway/core_tools.py`：`_UNDO_HISTORY` 支持 `None` 哨兵标记新建文本/`append`/`.xlsx` 文件，首次创建后调用 `mode="undo"` 可直接删除新建文件（`deleted_new_file: true`）并清理观察缓存。
     - `tests/test_v8_unit.py`：新增 `test_audit_polish_five_fixes` 全量回归覆盖上述 5 项（**34/34 PASS**）。
+  - **深度真机体检 `search_files` 与 `move` 4 项修复（35/35 单测 + 重启实机复验 PASS）**：
+    - `gateway/core_tools.py`：`search_files` 在 `rg`/`fd` 的 `pattern` 前统一补齐 `--` 分隔符（修复 `-` 开头字面量被误解析为选项）；`fd` 分支改为 `ok: rc == 0`（修复正则语法错误误报 `ok: true`），对 `mode="files"` 下 `*` 开头 `pattern` 自动切 `--glob` 并以 `max_results + 1` 精确判断 `truncated`；`rg` 开启 `context_lines > 0` 时 `count` 改为统计真实命中行并附带 `line_count`；`write_or_edit_file` `mode="move"` 修复异常路径返回二元组并在移动后迁移/清理 `_OBSERVED_FILES` 与 `_UNDO_HISTORY`。
+    - `tests/test_v8_unit.py`：新增 `test_audit_search_and_move_fixes` 回归测试（**35/35 PASS**）。
