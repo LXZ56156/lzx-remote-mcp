@@ -1,0 +1,54 @@
+{
+	key_type p256
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://lzx-mcp-hk.duckdns.org {
+	# 10 分钟临时短链图床（0 字节经过 MCP JSON-RPC，浏览器秒开）
+	handle_path /i/* {
+		root * /var/www/mcp-images
+		header Cache-Control "public, max-age=600"
+		file_server
+	}
+
+	# 仅限携带上传 Bearer Token 的短链图片写入端点（由本机网关推送）
+	handle /_img_upload/* {
+		reverse_proxy 127.0.0.1:18081
+	}
+
+	# Streamable HTTP MCP 与 OAuth 2.1 发现/授权端点
+	handle {
+		encode zstd gzip
+		reverse_proxy 127.0.0.1:18080 {
+			flush_interval -1
+			transport http {
+				keepalive 90s
+				keepalive_idle_conns 32
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+}
+
+# 供 LZX 本机直连上传短链图片（绕开 Clash/HY2 代理回环，40ms 满速直达）
+https://38.175.199.237 {
+	tls {
+		issuer acme {
+			profile shortlived
+		}
+	}
+	handle /_img_upload/* {
+		reverse_proxy 127.0.0.1:18081
+	}
+	handle_path /i/* {
+		root * /var/www/mcp-images
+		header Cache-Control "public, max-age=600"
+		file_server
+	}
+	handle /healthz {
+		reverse_proxy 127.0.0.1:18080
+	}
+}

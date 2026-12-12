@@ -1,0 +1,15 @@
+[client]
+# 主力直连 zgo-hk（实测 4.10 MB/s，免代理延迟最低）
+# 若切换至 vps-do (24.199.121.61) 备选节点，在下方 [client.transport.tcp] 取消注释 proxy 行走 HY2 隧道
+remote_addr = "38.175.199.237:2333"
+default_token = "REPLACE_WITH_STRONG_RANDOM_TOKEN"
+
+[client.transport]
+type = "tcp"
+
+[client.transport.tcp]
+nodelay = true
+# proxy = "socks5://127.0.0.1:7897"
+
+[client.services.lzx_mcp]
+local_addr = "127.0.0.1:8765"

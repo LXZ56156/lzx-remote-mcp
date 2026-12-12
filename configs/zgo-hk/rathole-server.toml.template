@@ -1,0 +1,12 @@
+[server]
+bind_addr = "0.0.0.0:2333"
+default_token = "REPLACE_WITH_STRONG_RANDOM_TOKEN"
+
+[server.transport]
+type = "tcp"
+
+[server.transport.tcp]
+nodelay = true
+
+[server.services.lzx_mcp]
+bind_addr = "127.0.0.1:18080"

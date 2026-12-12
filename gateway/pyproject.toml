@@ -1,0 +1,19 @@
+[project]
+name = "lzx-remote-mcp-gateway"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.13"
+dependencies = [
+    "cryptography>=51.0.1",
+    "fastmcp[code-mode]>=3.1.0",
+    "h2>=4.4.1",
+    "httpx>=0.29.0",
+    "openpyxl>=3.1.5",
+    "orjson>=3.13.0",
+    "pillow>=13.0.0",
+    "pyjwt>=2.15.1",
+    "pypdf>=7.3.1",
+    "python-docx>=1.2.0",
+    "pywinpty>=3.1.2",
+    "uvicorn>=0.56.0",
+]

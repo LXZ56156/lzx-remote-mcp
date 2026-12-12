@@ -1,0 +1,22 @@
+{
+  "description": "Static allowlist trimming codex-browser from 65 tools down to 14 high-frequency core tools before mounting into FastMCP CodeMode.",
+  "env": {
+    "CODEX_BRIDGE_NO_AUTO_FOREGROUND": "1"
+  },
+  "allowed_tools": [
+    "codex_doctor",
+    "codex_list_tabs",
+    "codex_create_tab",
+    "codex_claim_tab",
+    "codex_close_tab",
+    "codex_nav_and_wait",
+    "codex_dom_snapshot",
+    "codex_find_element",
+    "codex_click_element",
+    "codex_fill",
+    "codex_form_fill",
+    "codex_evaluate",
+    "codex_screenshot",
+    "codex_wait_for_element"
+  ]
+}

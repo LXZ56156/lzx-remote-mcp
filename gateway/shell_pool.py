@@ -1,0 +1,513 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import queue
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from winpty import PtyProcess
+
+from .config import find_pwsh
+
+ANSI_ESCAPE_RE = re.compile(
+    r"\x1B(?:"
+    r"\][^\x07\x1B]*(?:\x07|\x1B\\)"  # OSC sequences (window title, hyperlinks, etc.)
+    r"|\[[0-?]*[ -/]*[@-~]"           # CSI sequences
+    r"|[()][0-2AB]"                   # Character set selection
+    r"|[@-Z\\-_]"                     # 2-byte Fe/Fp sequences
+    r")"
+)
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+RESIDUAL_OSC_TITLE_RE = re.compile(r"(?m)^0;[^\n]*(?:pwsh|powershell)(?:\.exe)?[^\n]*\n?", re.IGNORECASE)
+
+# High-risk destructive command guardrails (read-only sc/netsh/reg query remain allowed)
+DENIED_COMMAND_PATTERNS = [
+    re.compile(r"(?i)\bformat\s+[a-z]:"),
+    re.compile(r"(?i)\bdiskpart\b"),
+    re.compile(r"(?i)\brm\s+-rf\s+[/\\](\s|$)"),
+    re.compile(r"(?i)\bRemove-Item\b.*-Recurse.*\s+[a-zA-Z]:\\(\s|$)"),
+    re.compile(r"(?i)\b(shutdown|restart-computer|stop-computer)\b"),
+    re.compile(r"(?i)\breg\s+(delete|add)\s+HKLM\\(SAM|SECURITY|SYSTEM\\CurrentControlSet\\Control\\Lsa)"),
+    re.compile(r"(?i)\bsc(\.exe)?\s+(delete|stop)\s+(hysteria|caddy|rathole|wuauserv|WinDefend)"),
+]
+
+
+def strip_ansi(text: str) -> str:
+    cleaned = ANSI_ESCAPE_RE.sub("", text)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = CONTROL_CHARS_RE.sub("", cleaned)
+    cleaned = RESIDUAL_OSC_TITLE_RE.sub("", cleaned)
+    return cleaned
+
+
+TEST_CMD_RE = re.compile(r"(?i)\b(pytest|vitest|jest|unittest|npm\s+test|pnpm\s+test)\b")
+ERROR_SIGNAL_RE = re.compile(
+    r"(?i)(^FAILED\b|\bERROR\b|\bException\b|\bTraceback\b|\bAssertionError\b|\bSyntaxError\b|\bFATAL\b|^\s*E\s{2,}|^={3,}.*(FAILED|ERRORS|short test summary))"
+)
+PASSED_NOISE_RE = re.compile(r"(?i)(^\s*(PASSED|ok\b|✓|✔|\.\s*$)|::.*PASSED\s*(\[\s*\d+%\])?$)")
+
+
+def compact_command_output(command: str, text: str, max_chars: int = 16000) -> tuple[str, bool, bool]:
+    """RTK-inspired output compactor: suppress verbose passing/progress noise, surface failures & tracebacks.
+    Returns (output_text, truncated, compacted)."""
+    if not text:
+        return text, False, False
+    lines = text.splitlines()
+    compacted = False
+
+    if TEST_CMD_RE.search(command) and len(lines) > 25:
+        out_lines: list[str] = []
+        folded = 0
+        for line in lines:
+            if PASSED_NOISE_RE.search(line) and not ERROR_SIGNAL_RE.search(line):
+                folded += 1
+                if folded <= 3:
+                    out_lines.append(line)
+                continue
+            if folded > 3:
+                out_lines.append(f"... [{folded - 3} passed/progress lines folded; pass compact=False for raw output] ...")
+            folded = 0
+            out_lines.append(line)
+        if folded > 3:
+            out_lines.append(f"... [{folded - 3} passed/progress lines folded; pass compact=False for raw output] ...")
+        if len(out_lines) < len(lines):
+            text = "\n".join(out_lines)
+            compacted = True
+            lines = out_lines
+
+    if len(text) <= max_chars:
+        return text, False, compacted
+
+    # When overflowing max_chars, extract failure/error context windows before falling back to head/tail truncation
+    err_indices = [i for i, l in enumerate(lines) if ERROR_SIGNAL_RE.search(l)]
+    if err_indices:
+        keep: set[int] = set(range(min(15, len(lines))))
+        for idx in err_indices:
+            for j in range(max(0, idx - 2), min(len(lines), idx + 5)):
+                keep.add(j)
+        for idx in range(max(0, len(lines) - 20), len(lines)):
+            keep.add(idx)
+        selected: list[str] = []
+        prev = -1
+        for idx in sorted(keep):
+            if prev != -1 and idx > prev + 1:
+                selected.append(f"... [{idx - prev - 1} non-error lines omitted; pass compact=False for raw output] ...")
+            selected.append(lines[idx])
+            prev = idx
+        focused = "\n".join(selected)
+        final_text, truncated = truncate_output(focused, max_chars)
+        return final_text, truncated, True
+
+    final_text, truncated = truncate_output(text, max_chars)
+    return final_text, truncated, compacted
+
+
+def truncate_output(text: str, max_chars: int = 16000) -> tuple[str, bool]:
+    max_chars = max(500, min(int(max_chars), 200000))
+    if len(text) <= max_chars:
+        return text, False
+    head_len = int(max_chars * 0.65)
+    tail_len = max_chars - head_len
+    omitted = len(text) - max_chars
+    return (
+        f"{text[:head_len]}\n\n... [truncated {omitted} chars; total {len(text)} chars] ...\n\n{text[-tail_len:]}",
+        True,
+    )
+
+
+def check_command_safety(command: str) -> str | None:
+    for pat in DENIED_COMMAND_PATTERNS:
+        if pat.search(command):
+            return f"Blocked by LZX safety guardrail (matched pattern: {pat.pattern})"
+    return None
+
+
+@dataclass
+class PersistentConPTYSession:
+    name: str
+    cwd: str
+    proc: PtyProcess
+    _chunks: queue.Queue[str] = field(default_factory=queue.Queue)
+    _reader_thread: threading.Thread | None = None
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _closed: bool = False
+    last_used: float = field(default_factory=time.time)
+    active_token: str | None = None
+    active_start_marker: str | None = None
+    active_end_re: re.Pattern[str] | None = None
+    active_command: str = ""
+    active_started_at: float = 0.0
+    active_compact: bool = True
+    active_captured: str = ""
+
+    def clear_active(self) -> None:
+        self.active_token = None
+        self.active_start_marker = None
+        self.active_end_re = None
+        self.active_command = ""
+        self.active_started_at = 0.0
+        self.active_compact = True
+        self.active_captured = ""
+
+    def start_reader(self) -> None:
+        def _loop() -> None:
+            while not self._closed and self.proc.isalive():
+                try:
+                    data = self.proc.read(4096)
+                    if data:
+                        self._chunks.put(data)
+                except EOFError:
+                    break
+                except Exception:
+                    time.sleep(0.05)
+
+        t = threading.Thread(target=_loop, name=f"conpty-{self.name}", daemon=True)
+        t.start()
+        self._reader_thread = t
+
+    def drain_buffer(self) -> str:
+        parts: list[str] = []
+        while True:
+            try:
+                parts.append(self._chunks.get_nowait())
+            except queue.Empty:
+                break
+        return "".join(parts)
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            if self.proc.isalive():
+                self.proc.terminate(force=True)
+        except Exception:
+            pass
+
+
+class ConPTYShellPool:
+    """Named persistent PowerShell ConPTY sessions on Windows 11.
+    Preserves working directory, environment variables, and venv across calls."""
+
+    def __init__(self, default_cwd: str | None = None, idle_timeout_sec: float = 1800.0) -> None:
+        self.default_cwd = default_cwd or str(Path.home())
+        self.idle_timeout_sec = max(60.0, float(idle_timeout_sec))
+        self.pwsh_path = find_pwsh()
+        self._sessions: dict[str, PersistentConPTYSession] = {}
+        self._reaper_task: asyncio.Task[None] | None = None
+        self._reclaim_count: int = 0
+
+    def start_reaper(self) -> None:
+        if self._reaper_task is not None and not self._reaper_task.done():
+            return
+        self._reaper_task = asyncio.create_task(self._reaper_loop(), name="conpty-idle-reaper")
+
+    async def _reaper_loop(self) -> None:
+        interval = min(60.0, max(10.0, self.idle_timeout_sec / 6.0))
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                self.reclaim_idle_sessions()
+        except asyncio.CancelledError:
+            return
+
+    def reclaim_idle_sessions(self) -> int:
+        now = time.time()
+        reclaimed = 0
+        for name, sess in list(self._sessions.items()):
+            if sess._lock.locked():
+                continue
+            if not sess.proc.isalive() or (now - sess.last_used) >= self.idle_timeout_sec:
+                sess.close()
+                self._sessions.pop(name, None)
+                reclaimed += 1
+        self._reclaim_count += reclaimed
+        return reclaimed
+
+    def status(self) -> dict[str, Any]:
+        alive = [name for name, s in self._sessions.items() if s.proc.isalive()]
+        return {
+            "active_sessions": len(alive),
+            "session_names": alive,
+            "idle_timeout_sec": self.idle_timeout_sec,
+            "reclaim_count": self._reclaim_count,
+        }
+
+    async def _spawn_async(self, name: str, cwd: str | None = None) -> PersistentConPTYSession:
+        target_cwd = cwd if cwd and Path(cwd).exists() else self.default_cwd
+        argv = [self.pwsh_path, "-NoLogo", "-NoProfile"]
+        proc = PtyProcess.spawn(argv, cwd=target_cwd, dimensions=(40, 512))
+        sess = PersistentConPTYSession(name=name, cwd=target_cwd, proc=proc)
+        sess.start_reader()
+
+        # Disable PSReadLine echo redraws, force UTF-8, silence prompt, and wait for init sentinel
+        init_tok = secrets.token_hex(4)
+        init_sentinel = f"__LZX_INIT_{init_tok}__"
+        init_script = "\n".join(
+            [
+                "Remove-Module PSReadLine -ErrorAction SilentlyContinue",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+                "$OutputEncoding = [System.Text.Encoding]::UTF8",
+                "function global:prompt { ' ' }",
+                f"Write-Output ('__LZX_INIT_' + '{init_tok}__')",
+            ]
+        )
+        init_b64 = base64.b64encode(init_script.encode("utf-8")).decode("ascii")
+        proc.write(
+            f". ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{init_b64}'))))\r\n"
+        )
+        init_buf = ""
+        init_deadline = time.perf_counter() + 4.0
+        while time.perf_counter() < init_deadline:
+            chunk = sess.drain_buffer()
+            if chunk:
+                init_buf += chunk
+                if init_sentinel in strip_ansi(init_buf):
+                    break
+            await asyncio.sleep(0.03)
+        await asyncio.sleep(0.05)
+        sess.drain_buffer()
+        self._sessions[name] = sess
+        return sess
+
+    async def get_or_create(self, name: str, cwd: str | None = None, reset: bool = False) -> PersistentConPTYSession:
+        existing = self._sessions.get(name)
+        if reset and existing is not None:
+            existing.close()
+            del self._sessions[name]
+            existing = None
+        if existing is not None and existing.proc.isalive():
+            existing.last_used = time.time()
+            return existing
+        return await self._spawn_async(name, cwd=cwd)
+
+    async def run(
+        self,
+        command: str,
+        *,
+        session: str = "default",
+        cwd: str | None = None,
+        timeout_sec: float = 35.0,
+        reset: bool = False,
+        interrupt: bool = False,
+        max_output_chars: int = 16000,
+        compact: bool = True,
+    ) -> dict[str, Any]:
+        if command:
+            blocked = check_command_safety(command)
+            if blocked:
+                return {"ok": False, "session": session, "error": blocked}
+
+        timeout_sec = max(1.0, min(float(timeout_sec), 300.0))
+        sess = await self.get_or_create(session, cwd=cwd, reset=reset)
+
+        async with sess._lock:
+            t0 = time.perf_counter()
+            if interrupt:
+                sess.proc.write("\x03")
+                sess.clear_active()
+                await asyncio.sleep(0.25)
+                drained = strip_ansi(sess.drain_buffer()).strip()
+                out_text, truncated = truncate_output(drained, max_output_chars)
+                return {
+                    "ok": True,
+                    "session": session,
+                    "interrupted": True,
+                    "cwd": sess.cwd,
+                    "truncated": truncated,
+                    "output": out_text,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                }
+
+            if not command.strip():
+                # Poll pending background output and detect completion of active timed-out command
+                poll_wait = min(timeout_sec, 5.0)
+                poll_deadline = time.perf_counter() + poll_wait
+                if sess.active_token and sess.active_end_re and sess.active_start_marker:
+                    while True:
+                        chunk = sess.drain_buffer()
+                        if chunk:
+                            sess.active_captured += chunk
+                        clean_now = strip_ansi(sess.active_captured)
+                        idx = clean_now.find(sess.active_start_marker)
+                        after_start = clean_now[idx + len(sess.active_start_marker):] if idx != -1 else clean_now
+                        if after_start.startswith("\n"):
+                            after_start = after_start[1:]
+                        m = sess.active_end_re.search(after_start)
+                        if m:
+                            raw_body = after_start[:m.start()].rstrip("\n")
+                            if sess.active_compact:
+                                body, truncated, compacted = compact_command_output(
+                                    sess.active_command, raw_body, max_output_chars
+                                )
+                            else:
+                                body, truncated = truncate_output(raw_body, max_output_chars)
+                                compacted = False
+                            exit_code = int(m.group(1))
+                            new_cwd = m.group(2).replace("\n", "").strip()
+                            sess.cwd = new_cwd
+                            sess.last_used = time.time()
+                            total_elapsed_ms = (
+                                round((time.perf_counter() - sess.active_started_at) * 1000, 1)
+                                if sess.active_started_at
+                                else round((time.perf_counter() - t0) * 1000, 1)
+                            )
+                            sess.clear_active()
+                            res: dict[str, Any] = {
+                                "ok": exit_code == 0,
+                                "session": session,
+                                "running": False,
+                                "exit_code": exit_code,
+                                "cwd": new_cwd,
+                                "elapsed_ms": total_elapsed_ms,
+                                "truncated": truncated,
+                                "output": body,
+                            }
+                            if compacted:
+                                res["compacted"] = True
+                            return res
+                        if time.perf_counter() >= poll_deadline:
+                            break
+                        await asyncio.sleep(0.03)
+
+                    clean_final = strip_ansi(sess.active_captured)
+                    idx = clean_final.find(sess.active_start_marker)
+                    partial_raw = clean_final[idx + len(sess.active_start_marker):] if idx != -1 else clean_final
+                    partial_raw = partial_raw.strip()
+                    out_text, truncated = truncate_output(partial_raw, max_output_chars)
+                    return {
+                        "ok": True,
+                        "session": session,
+                        "running": sess.proc.isalive(),
+                        "cwd": sess.cwd,
+                        "truncated": truncated,
+                        "output": out_text,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                    }
+
+                pre_pending = strip_ansi(sess.drain_buffer())
+                await asyncio.sleep(min(timeout_sec, 1.0))
+                more = strip_ansi(sess.drain_buffer())
+                out_text, truncated = truncate_output((pre_pending + more).strip(), max_output_chars)
+                return {
+                    "ok": True,
+                    "session": session,
+                    "running": False,
+                    "cwd": sess.cwd,
+                    "truncated": truncated,
+                    "output": out_text,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                }
+
+            sess.clear_active()
+            sess.drain_buffer()
+
+            token = secrets.token_hex(6)
+            start_marker = f"__LZX_START_{token}__"
+            end_marker = f"__LZX_END_{token}__"
+            eol_marker = f"__LZX_EOL_{token}__"
+
+            user_b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
+            wrapper_lines = ["$global:LASTEXITCODE = 0"]
+            if cwd:
+                escaped_cwd = cwd.replace("'", "''")
+                wrapper_lines.append(f"Set-Location -LiteralPath '{escaped_cwd}'")
+            wrapper_lines.extend(
+                [
+                    f"Write-Output ('__LZX_START_' + '{token}__')",
+                    "try {",
+                    f"  . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{user_b64}'))))",
+                    "  $__lzx_ok = $?",
+                    "  $__lzx_rc = if ($LASTEXITCODE -ne 0) { $LASTEXITCODE } elseif ($__lzx_ok) { 0 } else { 1 }",
+                    "} catch {",
+                    "  [Console]::Error.WriteLine($_.ToString())",
+                    "  $__lzx_rc = 1",
+                    "}",
+                    f"Write-Output (('__LZX_END_' + '{token}__:') + $__lzx_rc + ':' + (Get-Location).Path + (':__LZX_EOL_' + '{token}__'))",
+                ]
+            )
+            outer_b64 = base64.b64encode("\n".join(wrapper_lines).encode("utf-8")).decode("ascii")
+            full_line = (
+                f". ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{outer_b64}'))))\r\n"
+            )
+
+            sess.proc.write(full_line)
+
+            captured = ""
+            deadline = time.perf_counter() + timeout_sec
+            end_re = re.compile(
+                rf"{re.escape(end_marker)}:(-?\d+):(.*?):{re.escape(eol_marker)}",
+                re.DOTALL,
+            )
+
+            while time.perf_counter() < deadline:
+                chunk = sess.drain_buffer()
+                if chunk:
+                    captured += chunk
+                    clean_now = strip_ansi(captured)
+                    idx = clean_now.find(start_marker)
+                    if idx != -1:
+                        after_start = clean_now[idx + len(start_marker):]
+                        if after_start.startswith("\n"):
+                            after_start = after_start[1:]
+                        m = end_re.search(after_start)
+                        if m:
+                            raw_body = after_start[:m.start()].rstrip("\n")
+                            if compact:
+                                body, truncated, compacted = compact_command_output(command, raw_body, max_output_chars)
+                            else:
+                                body, truncated = truncate_output(raw_body, max_output_chars)
+                                compacted = False
+                            exit_code = int(m.group(1))
+                            new_cwd = m.group(2).replace("\n", "").strip()
+                            sess.cwd = new_cwd
+                            sess.last_used = time.time()
+                            res: dict[str, Any] = {
+                                "ok": exit_code == 0,
+                                "session": session,
+                                "exit_code": exit_code,
+                                "cwd": new_cwd,
+                                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                                "truncated": truncated,
+                                "output": body,
+                            }
+                            if compacted:
+                                res["compacted"] = True
+                            return res
+                await asyncio.sleep(0.03)
+
+            clean_final = strip_ansi(captured)
+            idx = clean_final.find(start_marker)
+            partial_raw = clean_final[idx + len(start_marker):].strip() if idx != -1 else clean_final.strip()
+            partial, truncated = truncate_output(partial_raw, max_output_chars)
+            sess.active_token = token
+            sess.active_start_marker = start_marker
+            sess.active_end_re = end_re
+            sess.active_command = command
+            sess.active_started_at = t0
+            sess.active_compact = compact
+            sess.active_captured = captured
+            return {
+                "ok": False,
+                "session": session,
+                "timed_out": True,
+                "still_running": sess.proc.isalive(),
+                "cwd": sess.cwd,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "truncated": truncated,
+                "output": partial,
+                "hint": f"Command exceeded {timeout_sec}s and remains alive in session '{session}'. Call shell_run(command='', session='{session}') to read more output, or reset=True to terminate.",
+            }
+
+    def close_all(self) -> None:
+        if self._reaper_task is not None and not self._reaper_task.done():
+            self._reaper_task.cancel()
+            self._reaper_task = None
+        for s in list(self._sessions.values()):
+            s.close()
+        self._sessions.clear()

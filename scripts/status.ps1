@@ -1,0 +1,141 @@
+﻿param(
+  [switch]$CopyPasscode,
+  [switch]$NoPause
+)
+
+$ErrorActionPreference = "Continue"
+$root = "D:\projects\lzx-remote-mcp"
+$secFile = Join-Path $root ".secrets\secrets.json"
+
+function Should-PauseOnExit {
+  if ($NoPause) { return $false }
+  if ([Console]::IsInputRedirected) { return $false }
+  try {
+    $parentPid = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
+    $parentName = (Get-Process -Id $parentPid -ErrorAction SilentlyContinue).ProcessName
+    # 在资源管理器双击 / 右键“使用 PowerShell 运行” / Win+R 时父进程通常是 explorer、svchost 或 sihost
+    if ($parentName -in @("explorer", "svchost", "sihost")) {
+      return $true
+    }
+  } catch {}
+  return $false
+}
+
+function Get-RootInstances {
+  param([object[]]$Procs)
+  if (-not $Procs -or $Procs.Count -eq 0) { return @() }
+  $pidSet = @{}
+  foreach ($p in $Procs) { $pidSet[[int]$p.ProcessId] = $true }
+  # uv venv shim spawns a child pythonw.exe with identical command line; count only top-level instances
+  return @($Procs | Where-Object { -not $pidSet.ContainsKey([int]$_.ParentProcessId) })
+}
+
+try {
+  if ($CopyPasscode) {
+    if (-not (Test-Path $secFile)) {
+      Write-Error "Missing $secFile"
+      exit 1
+    }
+    $sec = Get-Content $secFile -Raw | ConvertFrom-Json
+    Set-Clipboard -Value $sec.admin_passcode
+    Write-Host "[OK] admin_passcode copied to clipboard (not printed to terminal)." -ForegroundColor Green
+  } else {
+    Write-Host "=== LZX Remote MCP Status Dashboard ===" -ForegroundColor Cyan
+
+    Write-Host "`n[1] Windows Scheduled Tasks:" -ForegroundColor Yellow
+    Get-ScheduledTask -TaskName "LZX-RemoteMCP-*" -ErrorAction SilentlyContinue |
+      Select-Object TaskName, State | Format-Table -AutoSize
+
+    Write-Host "[2] Public HTTPS /healthz (https://lzx-mcp-hk.duckdns.org/healthz):" -ForegroundColor Yellow
+    try {
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      $h = Invoke-RestMethod -Uri "https://lzx-mcp-hk.duckdns.org/healthz" -TimeoutSec 8
+      $sw.Stop()
+      Write-Host "  Status: OK ($($sw.ElapsedMilliseconds)ms)" -ForegroundColor Green
+      Write-Host "  Subsystems: $($h.subsystems -join ', ')"
+      if ($null -ne $h.cached_subtools) {
+        Write-Host "  Cached Subtools: $($h.cached_subtools)"
+      }
+      if ($h.conpty) {
+        $sessList = if ($h.conpty.session_names -and $h.conpty.session_names.Count -gt 0) { $h.conpty.session_names -join ", " } else { "none" }
+        Write-Host ("  ConPTY: active={0} ({1}), idle_timeout={2}s, reclaims={3}" -f `
+          $h.conpty.active_sessions, $sessList, $h.conpty.idle_timeout_sec, $h.conpty.reclaim_count)
+      }
+      if ($h.serena) {
+        $idleDisplay = if ($null -ne $h.serena.idle_seconds) { "$($h.serena.idle_seconds)s" } else { "idle(stopped)" }
+        Write-Host ("  Serena: running={0}, session_ready={1}, idle={2}/{3}s, starts={4}, reclaims={5}, calls={6}" -f `
+          $h.serena.running, $h.serena.session_ready, $idleDisplay, $h.serena.idle_timeout_sec, `
+          $h.serena.start_count, $h.serena.reclaim_count, $h.serena.call_count)
+      }
+    } catch {
+      Write-Host "  Status: FAILED ($($_.Exception.Message))" -ForegroundColor Red
+    }
+
+    Write-Host "`n[3] TLS Certificate Expiry (lzx-mcp-hk.duckdns.org:443):" -ForegroundColor Yellow
+    try {
+      $tcp = [System.Net.Sockets.TcpClient]::new("lzx-mcp-hk.duckdns.org", 443)
+      $ssl = [System.Net.Security.SslStream]::new($tcp.GetStream(), $false)
+      $ssl.AuthenticateAsClient("lzx-mcp-hk.duckdns.org")
+      $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($ssl.RemoteCertificate)
+      $daysLeft = [Math]::Round(($cert.NotAfter - (Get-Date)).TotalDays, 2)
+      Write-Host "  Issuer: $($cert.Issuer)"
+      Write-Host "  Valid Until: $($cert.NotAfter.ToString('yyyy-MM-dd HH:mm:ss')) ($daysLeft days left)" -ForegroundColor Green
+      $ssl.Dispose(); $tcp.Dispose()
+    } catch {
+      Write-Host "  TLS Check Failed: $($_.Exception.Message)" -ForegroundColor Red
+    }
+
+    Write-Host "`n[4] Process Uniqueness & Tunnel Log Health:" -ForegroundColor Yellow
+    $allProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+    $gwProcs = @($allProcs | Where-Object { $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -match '-m\s+gateway\.server' })
+    $supProcs = @($allProcs | Where-Object { $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -match 'tunnel_supervisor\.pyw' })
+    $sshProcs = @($allProcs | Where-Object { $_.Name -ieq 'ssh.exe' -and $_.CommandLine -like '*127.0.0.1:18080:127.0.0.1:8765*' -and $_.CommandLine -like '*zgo-hk*' })
+
+    $gwRoots = Get-RootInstances -Procs $gwProcs
+    $supRoots = Get-RootInstances -Procs $supProcs
+    $supPidSet = @{}
+    foreach ($sp in $supProcs) { $supPidSet[[int]$sp.ProcessId] = $true }
+    $orphanSsh = @($sshProcs | Where-Object { -not $supPidSet.ContainsKey([int]$_.ParentProcessId) })
+
+    $gwColor = if ($gwRoots.Count -eq 1) { "Green" } else { "Red" }
+    $supColor = if ($supRoots.Count -eq 1) { "Green" } else { "Red" }
+    $sshColor = if ($sshProcs.Count -eq 1 -and $orphanSsh.Count -eq 0) { "Green" } else { "Red" }
+
+    Write-Host ("  gateway.server instances: {0} (PIDs: {1})" -f $gwRoots.Count, (($gwRoots.ProcessId) -join ", ")) -ForegroundColor $gwColor
+    Write-Host ("  tunnel_supervisor instances: {0} (PIDs: {1})" -f $supRoots.Count, (($supRoots.ProcessId) -join ", ")) -ForegroundColor $supColor
+    Write-Host ("  tunnel ssh.exe processes: {0} (PIDs: {1}, orphans: {2})" -f $sshProcs.Count, (($sshProcs.ProcessId) -join ", "), $orphanSsh.Count) -ForegroundColor $sshColor
+
+    if ($orphanSsh.Count -gt 0 -or $sshProcs.Count -gt 1) {
+      $badPids = ($orphanSsh.ProcessId -join ", ")
+      Write-Host "  [ALERT] Orphan/duplicate tunnel ssh.exe detected (orphan PIDs: $badPids). Restart LZX-RemoteMCP-Tunnel task or run: Stop-Process -Id $badPids -Force" -ForegroundColor Red
+    }
+
+    $tunnelLog = Join-Path $root "logs\tunnel.log"
+    if (Test-Path $tunnelLog) {
+      $cutoff = (Get-Date).AddMinutes(-5)
+      $recentFwdErrors = 0
+      $tailLines = Get-Content -Path $tunnelLog -Tail 80 -ErrorAction SilentlyContinue
+      foreach ($ln in $tailLines) {
+        if ($ln -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ .*remote port forwarding failed for listen port 18080') {
+          try {
+            $ts = [datetime]::ParseExact($matches[1], "yyyy-MM-dd HH:mm:ss", $null)
+            if ($ts -ge $cutoff) { $recentFwdErrors++ }
+          } catch {}
+        }
+      }
+      if ($recentFwdErrors -ge 2) {
+        Write-Host "  [ALERT] tunnel.log recorded $recentFwdErrors port-18080 forwarding failures in the last 5 minutes!" -ForegroundColor Red
+      } else {
+        Write-Host "  tunnel.log (last 5m): OK (port-18080 failures: $recentFwdErrors)" -ForegroundColor Green
+      }
+    }
+
+    Write-Host "`n[5] Tip:" -ForegroundColor Yellow
+    Write-Host "  Run '.\scripts\status.ps1 -CopyPasscode' to copy admin_passcode to clipboard for Gemini OAuth consent."
+  }
+} finally {
+  if (Should-PauseOnExit) {
+    Write-Host ""
+    Read-Host "Press Enter to close..." | Out-Null
+  }
+}
