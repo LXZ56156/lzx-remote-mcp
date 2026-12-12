@@ -29,6 +29,7 @@ D:\projects\lzx-remote-mcp\
 │   ├── ARCHITECTURE_V2.md           # 当前生产完整技术架构（V11 生产落地版）
 │   ├── BENCHMARKS_2026-12-12.md     # LZX + 三台 VPS + 图片压缩 + V11 生产实测基线
 │   ├── DEPLOYMENT_RUNBOOK.md        # zgo-hk & LZX 部署、无窗口守护与看门狗、验收与回滚手册
+│   ├── MIGRATION_VPS_DO_PLAN.md     # zgo-hk 到期替代：v6vps vs vps-do 实测对比与 vps-do 灰度迁移方案（待执行）
 │   ├── PROGRESS.md                  # 当前运行态总览、阶段进度与全量验收记录
 │   └── archive/                     # 历史 V3–V8 深度审计与优化路线图归档（已全部闭环）
 │       └── OPTIMIZATION_ROADMAP_V3.md .. V8.md

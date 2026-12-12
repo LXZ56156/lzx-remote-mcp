@@ -191,3 +191,6 @@
     - `gateway/shell_pool.py`：[P1] `PASSED_NOISE_RE` 兼容 `unittest -v` 同行拼接的 `test_xxx (...) ... Executing <Task ...>`；`timed_out` 与 `running=True` 轮询分支同步接入 `compact_command_output`。
     - `gateway/core_tools.py`：[P2] `search_files(mode="files")` `fd` 分支补齐 `--type f` 与 Python 回退保持纯文件一致；`shell_run` 文档补注 `command=''` 单次轮询上限 5s。
     - `tests/test_v8_unit.py`：新增 `test_v12_watchdog_traffic_guard_compact_inline_and_fd_files_only` 回归覆盖（**44/44 PASS**，公网 E2E **24/24 PASS**，`status.ps1` 全绿）。正式进入 **v1.0 Freeze** 稳定维护期。
+- [ ] **待执行：`zgo-hk` 到期边缘节点迁移至 `vps-do`（2026-12-12 预检定稿，详见 `docs/MIGRATION_VPS_DO_PLAN.md`）**
+  - 已完成 `v6vps`（原 HKCloudX `#1291840`）与 `vps-do`（`24.199.121.61`）只读实测：`v6vps` 仅纯 IPv6 入口且共享 IPv4 NAT 端口丢包严重（上传 0.10–0.34 MB/s、建连 4.8–26.3 s），不适合作为主力；`vps-do` 独享 IPv4、TCP 443 空闲且已有 Nginx/ACME、到 Gemini 145 ms / API 60.6 ms，确定为首选替代节点。
+  - 已梳理 3 项迁移要点（Clash 为 `24.199.121.61/32` 避开 `DO-SFO3-HY2` 自环、按现网规范建独立 `lzx-mcp-tunnel` SSH 用户放行 `-R`/`-L`、图床改走 SSH `-L 127.0.0.1:18081` 正向转发）与完整灰度/回滚步骤，待 `zgo-hk` 到期前择机执行。

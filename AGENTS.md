@@ -9,6 +9,7 @@
   - `docs/ARCHITECTURE_V2.md`：当前生产落地架构文档（V11 生产版，与 Google Doc《LZX 自托管最强 Remote MCP 架构与部署方案》同步）。
   - `docs/BENCHMARKS_2026-12-12.md`：LZX 本机、三台 VPS、真实图片压缩与最新 V11 生产全链路实测基线。
   - `docs/DEPLOYMENT_RUNBOOK.md`：`zgo-hk` 与 LZX 分步部署、无窗口守护与主动看门狗、验收与回滚操作手册。
+  - `docs/MIGRATION_VPS_DO_PLAN.md`：`zgo-hk` 到期替代方案（`v6vps` vs `vps-do` 实测对比与 `vps-do` 灰度迁移手册，待执行）。
   - `docs/PROGRESS.md`：当前运行态总览、里程碑进度与历次全量验收记录。
   - `docs/archive/OPTIMIZATION_ROADMAP_V3.md` ～ `V8.md`：历史 V3–V8 深度审计与优化路线图归档（均已闭环）。
   - `configs/`：服务端与客户端配置模板（不含明文密钥）。
