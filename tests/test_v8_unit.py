@@ -473,6 +473,132 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             await pipe.aclose()
             pool.close_all()
 
+    async def test_audit_five_utf16_raw_stdin_search_fixes(self) -> None:
+        import re
+
+        from fastmcp import FastMCP
+
+        from gateway.core_tools import register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.shell_pool import ConPTYShellPool
+
+        mcp = FastMCP("ut_five_utf16_fixes")
+        pool = ConPTYShellPool()
+        pipe = ImagePipeline(public_base_url="https://example.invalid", upload_token="")
+        register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+        try:
+            with tempfile.TemporaryDirectory(prefix="lzx_ut_five2_") as td:
+                root = Path(td)
+                # 1. Small & >512KB UTF-16 LE BOM reverse tail
+                small_u16 = root / "small_u16.txt"
+                small_u16.write_bytes(b"\xff\xfe" + "第一行\r\n第二行\r\n第三行\r\n".encode("utf-16-le"))
+                r_stail = await mcp.call_tool("read_file", {"path": str(small_u16), "start_line": -2})
+                d_stail = json.loads(r_stail.content[0].text)
+                self.assertTrue(d_stail["ok"], d_stail)
+                self.assertEqual(d_stail["total_lines"], 3)
+                self.assertIn("2: 第二行", d_stail["content"])
+                self.assertIn("3: 第三行", d_stail["content"])
+                self.assertNotIn("\x00", d_stail["content"])
+
+                big_u16 = root / "big_u16.txt"
+                lines = [f"line {i}: 你好世界 UTF16\r\n" for i in range(18000)]
+                big_u16.write_bytes(b"\xff\xfe" + "".join(lines).encode("utf-16-le"))
+                self.assertGreater(big_u16.stat().st_size, 512 * 1024)
+                r_btail = await mcp.call_tool("read_file", {"path": str(big_u16), "start_line": -3})
+                d_btail = json.loads(r_btail.content[0].text)
+                self.assertTrue(d_btail["ok"], d_btail)
+                self.assertIn("line 17999: 你好世界 UTF16", d_btail["content"])
+                self.assertNotIn("\x00", d_btail["content"])
+
+                # 2. UTF-16 LE BOM outline=True
+                ps_u16 = root / "utf16_script.ps1"
+                ps_u16.write_bytes(
+                    b"\xff\xfe" + "function Test-Utf16 {\r\n    Write-Output 1\r\n}\r\n".encode("utf-16-le")
+                )
+                r_out = await mcp.call_tool("read_file", {"path": str(ps_u16), "outline": True})
+                d_out = json.loads(r_out.content[0].text)
+                self.assertTrue(d_out["ok"], d_out)
+                self.assertEqual(d_out["symbol_count"], 1, d_out)
+                self.assertIn("Test-Utf16", d_out["outline"])
+
+                # 3. UTF-16 LE BOM JSON edit + verify
+                js_u16 = root / "utf16_cfg.json"
+                js_u16.write_bytes(b"\xff\xfe" + '{"a": 1}\r\n'.encode("utf-16-le"))
+                r_ed = await mcp.call_tool(
+                    "write_or_edit_file",
+                    {"path": str(js_u16), "mode": "edit", "old_text": '{"a": 1}', "new_text": '{"a": 2}', "verify": True},
+                )
+                d_ed = json.loads(r_ed.content[0].text)
+                self.assertTrue(d_ed["ok"], d_ed)
+                self.assertEqual(d_ed.get("verify", {}).get("syntax"), "json OK", d_ed)
+                self.assertNotIn("syntax_error", d_ed.get("verify", {}))
+
+                # 5. search_files(mode='files') single file root & case-sensitive post_glob
+                f_upper = root / "Report_A.txt"
+                f_lower = root / "report_b.txt"
+                f_upper.write_text("hi\n", encoding="utf-8")
+                f_lower.write_text("hi\n", encoding="utf-8")
+
+                r_single = await mcp.call_tool(
+                    "search_files", {"root": str(f_upper), "mode": "files", "pattern": "Report"}
+                )
+                d_single = json.loads(r_single.content[0].text)
+                self.assertTrue(d_single["ok"], d_single)
+                self.assertEqual(d_single["engine"], "direct")
+                self.assertEqual(d_single["count"], 1)
+
+                r_cs = await mcp.call_tool(
+                    "search_files",
+                    {"root": str(root), "mode": "files", "pattern": "Report|report", "glob": "Report*", "ignore_case": False},
+                )
+                d_cs = json.loads(r_cs.content[0].text)
+                self.assertTrue(d_cs["ok"], d_cs)
+                self.assertEqual(d_cs["count"], 1, d_cs)
+                self.assertTrue(d_cs["matches"][0].endswith("Report_A.txt"))
+
+            # 4a. raw_stdin when process dies mid-wait returns ok=False, exited=True & clears active_token
+            sess_dead = await pool.get_or_create("ut_five_raw_dead")
+            sess_dead.active_token = "rawdead"
+            sess_dead.active_start_marker = "__LZX_START_rawdead__"
+            sess_dead.active_end_re = re.compile(r"__LZX_END_rawdead__:(-?\d*):(\d+):(.*?):__LZX_EOL_rawdead__", re.DOTALL)
+
+            async def _kill_dead() -> None:
+                await asyncio.sleep(0.12)
+                sess_dead.proc.close(force=True)
+
+            t_kill = asyncio.create_task(_kill_dead())
+            try:
+                r_raw_dead = await pool.run("ping", session="ut_five_raw_dead", raw_stdin=True, timeout_sec=2.0)
+            finally:
+                await t_kill
+            self.assertFalse(r_raw_dead["ok"], r_raw_dead)
+            self.assertTrue(r_raw_dead.get("exited"))
+            self.assertFalse(r_raw_dead.get("running", True))
+            self.assertIsNone(sess_dead.active_token)
+
+            # 4b. raw_stdin when interrupted mid-wait returns ok=False, interrupted=True & clears active_token
+            sess_int = await pool.get_or_create("ut_five_raw_int")
+            sess_int.active_token = "rawint"
+            sess_int.active_start_marker = "__LZX_START_rawint__"
+            sess_int.active_end_re = re.compile(r"__LZX_END_rawint__:(-?\d*):(\d+):(.*?):__LZX_EOL_rawint__", re.DOTALL)
+
+            async def _set_int() -> None:
+                await asyncio.sleep(0.12)
+                sess_int._interrupted_event.set()
+
+            t_int = asyncio.create_task(_set_int())
+            try:
+                r_raw_int = await pool.run("ping", session="ut_five_raw_int", raw_stdin=True, timeout_sec=2.0)
+            finally:
+                await t_int
+            self.assertFalse(r_raw_int["ok"], r_raw_int)
+            self.assertTrue(r_raw_int.get("interrupted"))
+            self.assertFalse(r_raw_int.get("running", True))
+            self.assertIsNone(sess_int.active_token)
+        finally:
+            await pipe.aclose()
+            pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

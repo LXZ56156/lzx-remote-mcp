@@ -268,6 +268,20 @@ def _detect_text_encoding(raw_bytes: bytes) -> tuple[str, bytes]:
     return "utf-8", b""
 
 
+def _read_text_auto_encoding(path: Path, *, errors: str = "replace") -> str:
+    raw_bytes = path.read_bytes()
+    enc, bom = _detect_text_encoding(raw_bytes)
+    payload = raw_bytes[len(bom) :] if bom else raw_bytes
+    return payload.decode(enc, errors=errors)
+
+
+def _match_glob_pattern(name: str, rel_posix: str, glob_pat: str, *, ignore_case: bool) -> bool:
+    if ignore_case:
+        g = glob_pat.lower()
+        return fnmatch.fnmatchcase(name.lower(), g) or fnmatch.fnmatchcase(rel_posix.lower(), g)
+    return fnmatch.fnmatchcase(name, glob_pat) or fnmatch.fnmatchcase(rel_posix, glob_pat)
+
+
 def _read_text_with_format(path: Path) -> tuple[str, str, bytes, bytes, str]:
     raw_bytes = path.read_bytes()
     enc, bom = _detect_text_encoding(raw_bytes)
@@ -423,23 +437,35 @@ def _apply_edit_waterfall(
 
 
 def _tail_lines_from_file(path: Path, count: int) -> tuple[list[str], int | None]:
-    """Read last `count` lines efficiently from end of file."""
+    """Read last `count` lines efficiently from end of file (UTF-8 & UTF-16 BOM aware)."""
     size = path.stat().st_size
+    with path.open("rb") as f_head:
+        head = f_head.read(4)
+    enc, bom = _detect_text_encoding(head)
+
     if size <= 512 * 1024:
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        raw = path.read_bytes()
+        payload = raw[len(bom) :] if bom else raw
+        text = payload.decode(enc, errors="replace")
         all_lines = text.splitlines()
         return all_lines[-count:], len(all_lines)
 
     chunk_size = 65536
     buf = b""
+    is_utf16 = enc in ("utf-16-le", "utf-16-be")
+    nl_bytes = b"\n\x00" if enc == "utf-16-le" else (b"\x00\n" if enc == "utf-16-be" else b"\n")
+    min_pos = len(bom) if bom else 0
     with path.open("rb") as f:
         pos = size
-        while pos > 0 and buf.count(b"\n") <= count + 1:
-            read_len = min(chunk_size, pos)
+        while pos > min_pos and buf.count(nl_bytes) <= count + 1:
+            remaining = pos - min_pos
+            read_len = min(chunk_size, remaining)
+            if is_utf16 and read_len < remaining and (read_len % 2 != 0):
+                read_len -= 1
             pos -= read_len
             f.seek(pos)
             buf = f.read(read_len) + buf
-    text = buf.decode("utf-8", errors="replace")
+    text = buf.decode(enc, errors="replace")
     lines = text.splitlines()
     return lines[-count:], None
 
@@ -599,7 +625,7 @@ def _estimate_brace_end(lines: list[str], start_idx: int) -> int:
 
 def _extract_code_outline(path: Path, max_chars: int) -> dict[str, Any]:
     ext = path.suffix.lower()
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    text = _read_text_auto_encoding(path, errors="replace")
     lines = text.splitlines()
     symbols: list[dict[str, Any]] = []
     formatted_lines: list[str] = []
@@ -1055,19 +1081,19 @@ def _sync_syntax_verify(path: Path) -> dict[str, Any]:
     ext = path.suffix.lower()
     try:
         if ext == ".py":
-            src = path.read_text(encoding="utf-8-sig")
+            src = _read_text_auto_encoding(path, errors="strict")
             compile(src, str(path), "exec")
             report["syntax"] = "python syntax OK"
         elif ext == ".json":
-            json.loads(path.read_text(encoding="utf-8-sig"))
+            json.loads(_read_text_auto_encoding(path, errors="strict"))
             report["syntax"] = "json OK"
         elif ext == ".toml":
-            tomllib.loads(path.read_text(encoding="utf-8-sig"))
+            tomllib.loads(_read_text_auto_encoding(path, errors="strict"))
             report["syntax"] = "toml OK"
         elif ext in (".yaml", ".yml"):
             try:
                 import yaml  # type: ignore[import-untyped]
-                yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+                yaml.safe_load(_read_text_auto_encoding(path, errors="strict"))
                 report["syntax"] = "yaml OK"
             except ImportError:
                 pass
@@ -1830,6 +1856,32 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 res_rg["line_count"] = len(out_lines)
             return res_rg
 
+        if mode == "files" and await asyncio.to_thread(root_path.is_file):
+            fname = root_path.name
+            pat_s = pattern.strip()
+            matched = True
+            if glob and not _match_glob_pattern(fname, fname, glob, ignore_case=ignore_case):
+                matched = False
+            if matched and pat_s:
+                if not literal and pat_s.startswith("*"):
+                    matched = _match_glob_pattern(fname, fname, pat_s, ignore_case=ignore_case)
+                else:
+                    eff = re.escape(pat_s) if literal else pat_s
+                    try:
+                        rx_single = re.compile(eff, re.IGNORECASE if ignore_case else 0)
+                    except re.error as exc:
+                        return {"ok": False, "error": f"Invalid regex pattern: {exc}"}
+                    matched = bool(rx_single.search(fname))
+            found = [str(root_path)] if matched else []
+            return {
+                "ok": True,
+                "engine": "direct",
+                "count": len(found),
+                "truncated": False,
+                "matches": found,
+                "stderr": None,
+            }
+
         if mode == "files" and fd:
             extra: list[str] = ["--ignore-case" if ignore_case else "--case-sensitive"]
             if include_hidden:
@@ -1872,7 +1924,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                         rel_posix = p_line.relative_to(root_path).as_posix()
                     except Exception:
                         rel_posix = p_line.name
-                    if fnmatch.fnmatch(p_line.name, glob) or fnmatch.fnmatch(rel_posix, glob):
+                    if _match_glob_pattern(p_line.name, rel_posix, glob, ignore_case=ignore_case):
                         filtered.append(line)
                 truncated = len(filtered) > max_results
                 lines = filtered[:max_results]
@@ -1914,7 +1966,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                         rel_posix = fpath.relative_to(root_path).as_posix()
                     except Exception:
                         rel_posix = fname
-                    if glob and not (fnmatch.fnmatch(fname, glob) or fnmatch.fnmatch(rel_posix, glob)):
+                    if glob and not _match_glob_pattern(fname, rel_posix, glob, ignore_case=ignore_case):
                         continue
                     if mode == "files":
                         if not pattern or rx.search(fname) or rx.search(rel_posix):

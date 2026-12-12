@@ -153,3 +153,7 @@
     - `gateway/core_tools.py`：`mode="move"` 捕获 `shutil.move` 实际落盘路径，修复目标为已存在目录时返回路径与 CAS/Undo 键错位；`_apply_crop` 拒绝完全越界区域不再静默钳制为 `1x1`；`read_file` >1 MB 流式读取支持 UTF-16 BOM 探测。
     - `gateway/server.py`：`call_subtool(steps=[])` 空列表返回明确错误 `Pipeline 'steps' must be a non-empty list.`。
     - `tests/test_v8_unit.py`：新增 `test_audit_six_fixes` 全量回归覆盖（**36/36 PASS**）。
+  - **深度真机体检 5 项 UTF-16 / `raw_stdin` / `search_files` 边界修复（37/37 单测 + 重启复验 PASS）**：
+    - `gateway/core_tools.py`：新增 `_read_text_auto_encoding` 与 `_match_glob_pattern`，修复 `_tail_lines_from_file`（≤512 KB 与 >512 KB 分块均支持 UTF-16 LE/BE BOM 与 2 字节码元边界对齐）、`_extract_code_outline`（支持 UTF-16 代码/文档大纲提取）、`_sync_syntax_verify`（支持 UTF-16 `.py`/`.json`/`.toml`/`.yaml` 语法校验不误报）；`search_files(mode="files")` 支持单文件 `root` 直出匹配，且 `post_glob` / Python 回退改用 `fnmatchcase` 严格遵循 `ignore_case`。
+    - `gateway/shell_pool.py`：`raw_stdin=True` 等待期间若底层进程退出或收到 `interrupt=True`，同步清理 `active_token` 并准确返回 `ok: false, exited: true` / `interrupted: true`。
+    - `tests/test_v8_unit.py`：新增 `test_audit_five_utf16_raw_stdin_search_fixes` 全量回归覆盖（**37/37 PASS**）。

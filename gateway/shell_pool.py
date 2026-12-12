@@ -560,11 +560,13 @@ class ConPTYShellPool:
                 deadline = time.perf_counter() + wait_window
                 raw_delta = ""
                 last_data_at: float | None = None
+                was_interrupted = False
                 while time.perf_counter() < deadline:
                     if sess._closed or not sess.proc.isalive():
                         break
                     if sess._interrupted_event.is_set():
                         sess._interrupted_event.clear()
+                        was_interrupted = True
                         break
                     chunk = sess.drain_buffer()
                     if chunk:
@@ -608,11 +610,38 @@ class ConPTYShellPool:
                 sess.last_used = time.time()
                 clean_delta = _strip_raw_stdin_echo(strip_ansi(raw_delta).strip(), command)
                 out_text, truncated = truncate_output(clean_delta, max_output_chars)
+                if was_interrupted:
+                    sess.clear_active()
+                    return {
+                        "ok": False,
+                        "session": session,
+                        "raw_stdin": True,
+                        "interrupted": True,
+                        "running": False,
+                        "cwd": sess.cwd,
+                        "truncated": truncated,
+                        "output": out_text,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                    }
+                if sess._closed or not sess.proc.isalive():
+                    sess.clear_active()
+                    return {
+                        "ok": False,
+                        "session": session,
+                        "raw_stdin": True,
+                        "running": False,
+                        "exited": True,
+                        "cwd": sess.cwd,
+                        "truncated": truncated,
+                        "output": out_text,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        "hint": f"Shell session '{session}' exited or was closed during execution. Next call will automatically spawn a fresh session.",
+                    }
                 return {
                     "ok": True,
                     "session": session,
                     "raw_stdin": True,
-                    "running": sess.proc.isalive(),
+                    "running": True,
                     "cwd": sess.cwd,
                     "truncated": truncated,
                     "output": out_text,
