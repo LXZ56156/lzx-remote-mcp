@@ -82,3 +82,15 @@
   - **P2 与回归验收**：
     - `gateway/oauth_provider.py`：启用 SQLite WAL 模式、`busy_timeout=5000`、60s Token 内存缓存与 `asyncio.to_thread` 异步卸载。
     - `scripts/e2e_verify.py` 新增 V6 回归项（5c）并主动清理 `e2e` 会话，公网全量 21 项 **100% PASS**（`get_schema` **8.7 ms**、CUA 2 步变量管线 **49.5 ms**、双模读图 **127 ms**、`conpty_active=0`），并同步更新 `local-agent-workflow` 技能。
+- [x] **M9：V7 深度审计修复与并发/安全/观测性全量加固（2026-12-12 全量单测 8/8 + 公网 E2E 22/22 PASS）**
+  - **P0 致命缺陷修复**：
+    - `gateway/core_tools.py`：补齐缺失的 `import time`，彻底消除 Windows `PermissionError` 指数退避重试分支的 `NameError` 崩溃风险。
+    - `gateway/shell_pool.py`：修复 `$LASTEXITCODE = $null` 时 PowerShell 退出码拼入空字符串导致 `end_re` 失配卡死超时的缺陷（改为安全判断 `$LASTEXITCODE` 与 `$__lzx_ok`，并放宽 `end_re` 为 `(-?\d*)`）。
+    - `gateway/shell_pool.py`：`interrupt=True` 在 `sess._lock.locked()` 时绕过锁直接注入 `\x03` 立即打断前台进程；`close=True` 立即移出池并关闭，不再死等长命令锁释放。
+  - **P1/P2 并发、安全、性能与观测性升级**：
+    - `gateway/shell_pool.py`：`ConPTYShellPool.get_or_create()` 增加 `asyncio.Lock` 消除并发首次建会话重复 `pwsh.exe` 竞态；`command=""` 轮询改为仅在新增分片时清洗 ANSI 并引入 2 MB `active_captured` 滚动封顶与 `active_polled_clean_offset`；抽取 `_strip_raw_stdin_echo()` 统一覆盖 `raw_stdin=True` 完成与运行中双分支。
+    - `gateway/core_tools.py`：新增 `_is_blocked_secret_path()` 拦截 `read_file`/`write_or_edit_file` 直读/写 `.secrets/`；新增 `_is_probably_binary()` 8 KB 二进制嗅探（兼容 UTF-16 BOM 与中文 UTF-8）；`read_file(paths=[...])` 升级为 `asyncio.gather` 真并发读；新增 `get_core_tools_stats()` 暴露内存占用统计。
+    - `gateway/server.py`：新增 `_GatewayActivityMiddleware` 覆盖全部 8 工具更新 `last_gateway_activity_at`（修复长编码期间 CUA 条件保活误判），并记录 `tool_call_counts`/`tool_errors_total`；`/healthz` 新增 `uptime_sec`、`process_rss_mb`（Win64 `argtypes`/`restype` 精确绑定）、`tool_calls_total`、`tool_errors_total`、`core_tools`；修正 `53` 子工具注释与 `scripts/status.ps1` 展示。
+  - **测试体系与回归验收**：
+    - 新增本地单元测试套件 `tests/test_v7_unit.py`（8/8 PASS，覆盖 `PermissionError` 重试、二进制嗅探、`.secrets` 防护、缩进容错、REPL 回显剥离、并发 `get_or_create`、`$LASTEXITCODE=$null`、Win64 RSS 采样）。
+    - `scripts/e2e_verify.py` 新增 `5d` V7 专项回归与 `/healthz` V7 遥测断言，公网 `https://lzx-mcp-hk.duckdns.org` 全量 **22/22 PASS**；同步更新 `README.md` 与 `local-agent-workflow` 技能。

@@ -660,7 +660,39 @@ async def main() -> None:
         assert d_v6_cls["ok"] and d_v6_cls.get("closed") is True
         print("[PASS] 5c. V6 regression: P0-1 indent preservation, P1-1 clean PyREPL, P2-1 raw_stdin safety & session cleanup")
 
-    # P3-1 / V5 P3-3 / V6 P1-2: Verify enhanced /healthz fields including cua_warmed & cua_last_active_sec
+        # V7 regression: P0-2 $LASTEXITCODE=$null, P1-4 binary guard, P1-5 .secrets guard
+        t_v7_null = time.perf_counter()
+        r_v7_null = await client.call_tool(
+            "shell_run",
+            {"command": "$LASTEXITCODE = $null; Write-Output 'v7_null_rc_ok'", "session": "e2e_v7", "timeout_sec": 5},
+        )
+        dt_v7_null = (time.perf_counter() - t_v7_null) * 1000
+        d_v7_null = json.loads(r_v7_null.content[0].text)
+        assert (
+            d_v7_null["ok"]
+            and d_v7_null.get("exit_code") == 0
+            and d_v7_null.get("output") == "v7_null_rc_ok"
+            and dt_v7_null < 3500
+        ), f"V7 P0-2 $LASTEXITCODE=$null failed: {d_v7_null} ({dt_v7_null:.1f}ms)"
+        await client.call_tool("shell_run", {"command": "", "session": "e2e_v7", "close": True})
+
+        r_v7_sec = await client.call_tool("read_file", {"path": str(SECRETS_PATH)})
+        d_v7_sec = json.loads(r_v7_sec.content[0].text)
+        assert not d_v7_sec["ok"] and "Access denied" in d_v7_sec.get("error", ""), f"V7 P1-5 .secrets guard failed: {d_v7_sec}"
+
+        v7_bin_dir = Path(tempfile.mkdtemp(prefix="lzx_v7_e2e_"))
+        try:
+            v7_bin = v7_bin_dir / "sample.bin"
+            v7_bin.write_bytes(b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00BINARY_PAYLOAD")
+            r_v7_bin = await client.call_tool("read_file", {"path": str(v7_bin)})
+            d_v7_bin = json.loads(r_v7_bin.content[0].text)
+            assert not d_v7_bin["ok"] and d_v7_bin.get("type") == "binary", f"V7 P1-4 binary guard failed: {d_v7_bin}"
+        finally:
+            import shutil as _shutil_v7
+            _shutil_v7.rmtree(v7_bin_dir, ignore_errors=True)
+        print(f"[PASS] 5d. V7 regression: $LASTEXITCODE=$null ({dt_v7_null:.0f}ms), binary guard & .secrets guard OK")
+
+    # P3-1 / V5 P3-3 / V6 P1-2 / V7 P2-3: Verify enhanced /healthz fields
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as hc:
         rh = await hc.get("/healthz")
         assert rh.status_code == 200
@@ -671,13 +703,19 @@ async def main() -> None:
             and "e2e_poll" not in hz["conpty"]["session_names"]
             and "e2e" not in hz["conpty"]["session_names"]
             and "e2e_v6_repl" not in hz["conpty"]["session_names"]
+            and "e2e_v7" not in hz["conpty"]["session_names"]
             and hz["cached_subtools"] >= 52
             and "cua_warmed" in hz
             and "cua_last_active_sec" in hz
+            and "uptime_sec" in hz
+            and "process_rss_mb" in hz
+            and hz.get("tool_calls_total", 0) > 0
+            and "core_tools" in hz
             and hz["serena"]["session_ready"] is True
-        ), f"V6 /healthz incomplete: {hz}"
+        ), f"V7 /healthz incomplete: {hz}"
         print(
-            f"[PASS] 6. V5 /healthz enhanced: cached_subtools={hz['cached_subtools']}, "
+            f"[PASS] 6. V7 /healthz enhanced: uptime={hz['uptime_sec']}s, rss={hz['process_rss_mb']}MB, "
+            f"tool_calls={hz['tool_calls_total']}, cached_subtools={hz['cached_subtools']}, "
             f"cua_warmed={hz['cua_warmed']} ({hz.get('cua_warmup_ms')}ms), "
             f"conpty_active={hz['conpty']['active_sessions']}, serena_session_ready={hz['serena']['session_ready']}"
         )

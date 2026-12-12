@@ -14,6 +14,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import tomllib
 from pathlib import Path
 from typing import Any, Literal
@@ -23,6 +24,7 @@ from fastmcp.tools import ToolResult
 from mcp.types import TextContent, ToolAnnotations
 from PIL import Image, ImageGrab, ImageOps
 
+from .config import SECRETS_DIR
 from .image_middleware import ImagePipeline
 from .shell_pool import ConPTYShellPool, truncate_output
 
@@ -41,6 +43,41 @@ _OBSERVED_FILES: OrderedDict[str, tuple[int, str]] = OrderedDict()
 _UNDO_HISTORY: OrderedDict[str, deque[bytes]] = OrderedDict()
 _UNDO_TOTAL_BYTES = 0
 _STATE_LOCK = threading.Lock()
+_SECRETS_ROOT_RESOLVED = SECRETS_DIR.resolve(strict=False)
+
+
+def get_core_tools_stats() -> dict[str, Any]:
+    with _STATE_LOCK:
+        return {
+            "observed_files": len(_OBSERVED_FILES),
+            "undo_files": len(_UNDO_HISTORY),
+            "undo_buffer_bytes": _UNDO_TOTAL_BYTES,
+        }
+
+
+def _is_blocked_secret_path(path: Path) -> bool:
+    try:
+        resolved = path.resolve(strict=False)
+        return resolved == _SECRETS_ROOT_RESOLVED or resolved.is_relative_to(_SECRETS_ROOT_RESOLVED)
+    except Exception:
+        return False
+
+
+def _is_probably_binary(path: Path, sample_size: int = 8192) -> bool:
+    try:
+        with path.open("rb") as f:
+            sample = f.read(sample_size)
+    except OSError:
+        return False
+    if not sample:
+        return False
+    # Allow UTF-16 BOM text files
+    if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False
+    if b"\x00" in sample:
+        return True
+    ctrl_count = sum(1 for b in sample if (b < 0x20 and b not in (9, 10, 12, 13, 27)) or b == 0x7F)
+    return (ctrl_count / len(sample)) > 0.10
 
 
 def _get_observed(key: str) -> tuple[int, str] | None:
@@ -983,6 +1020,12 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
     ) -> dict[str, Any]:
         clean_target, xlsx_anchor = _parse_xlsx_anchor(target)
         p = Path(clean_target).expanduser()
+        if _is_blocked_secret_path(p):
+            return {
+                "ok": False,
+                "path": str(p),
+                "error": "Access denied: .secrets directory is protected by LZX security policy.",
+            }
         exists, is_dir = await asyncio.to_thread(lambda: (p.exists(), p.is_dir()))
         if not exists:
             return {"ok": False, "path": str(p), "error": f"File not found: {p}"}
@@ -1020,6 +1063,15 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 max_lines=max_lines,
                 sheet_spec=xlsx_anchor,
             )
+        if await asyncio.to_thread(_is_probably_binary, p):
+            fsize = await asyncio.to_thread(lambda: p.stat().st_size)
+            return {
+                "ok": False,
+                "type": "binary",
+                "path": str(p),
+                "file_bytes": fsize,
+                "error": f"'{p.name}' appears to be a binary file ({fsize/1024:.1f} KB). Use shell_run to inspect binary files.",
+            }
         if outline:
             return await asyncio.to_thread(_extract_code_outline, p, max_chars)
 
@@ -1048,18 +1100,22 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         For images (.png/.jpg/.webp), call read_image_fast instead."""
         if paths:
             per_budget = max(1000, int(max_chars) // max(1, len(paths)))
-            results = [
-                await _read_single_path(
-                    item,
-                    start_line=start_line,
-                    max_lines=max_lines,
-                    max_chars=per_budget,
-                    depth=depth,
-                    project_context=project_context,
-                    outline=outline,
+            results = list(
+                await asyncio.gather(
+                    *(
+                        _read_single_path(
+                            item,
+                            start_line=start_line,
+                            max_lines=max_lines,
+                            max_chars=per_budget,
+                            depth=depth,
+                            project_context=project_context,
+                            outline=outline,
+                        )
+                        for item in paths[:20]
+                    )
                 )
-                for item in paths[:20]
-            ]
+            )
             return {
                 "ok": True,
                 "mode": "batch",
@@ -1097,6 +1153,12 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         detects concurrent edits (CAS warning, or hard reject with strict_cas=True), keeps a bounded 20-step
         undo buffer, and returns a compact 3-line unified diff plus zero-disk-footprint syntax verification."""
         p = Path(path).expanduser()
+        if _is_blocked_secret_path(p):
+            return {
+                "ok": False,
+                "path": str(p),
+                "error": "Access denied: .secrets directory is protected by LZX security policy.",
+            }
 
         def _sync_write_or_edit() -> tuple[dict[str, Any], bool]:
             resolved_key = str(p.resolve()) if p.exists() else str(p)

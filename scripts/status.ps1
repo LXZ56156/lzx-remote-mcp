@@ -52,6 +52,16 @@ try {
       $h = Invoke-RestMethod -Uri "https://lzx-mcp-hk.duckdns.org/healthz" -TimeoutSec 8
       $sw.Stop()
       Write-Host "  Status: OK ($($sw.ElapsedMilliseconds)ms)" -ForegroundColor Green
+      if ($null -ne $h.uptime_sec -or $null -ne $h.process_rss_mb) {
+        $upStr = if ($null -ne $h.uptime_sec) { "$($h.uptime_sec)s" } else { "n/a" }
+        $rssStr = if ($null -ne $h.process_rss_mb) { "$($h.process_rss_mb) MB" } else { "n/a" }
+        $callsStr = if ($null -ne $h.tool_calls_total) { "$($h.tool_calls_total) (err=$($h.tool_errors_total))" } else { "n/a" }
+        Write-Host "  Runtime: uptime=$upStr, rss=$rssStr, tool_calls=$callsStr"
+      }
+      if ($h.core_tools) {
+        $undoKb = [Math]::Round(($h.core_tools.undo_buffer_bytes / 1024.0), 1)
+        Write-Host "  CoreTools: observed=$($h.core_tools.observed_files), undo_files=$($h.core_tools.undo_files) (${undoKb} KB)"
+      }
       Write-Host "  Subsystems: $($h.subsystems -join ', ')"
       if ($null -ne $h.cached_subtools) {
         Write-Host "  Cached Subtools: $($h.cached_subtools)"

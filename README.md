@@ -7,7 +7,7 @@
 - **零成本独享限额 HTTPS**：基于香港 `zgo-hk` (`38.175.199.237`) + DuckDNS 免费二级域名 `https://lzx-mcp-hk.duckdns.org/mcp`（位于 Public Suffix List 独享 Let's Encrypt 限额，满足 Gemini 网页端强制 FQDN 校验）+ Caddy v2.11.9 自动签发 90 天 ECDSA P-256 域名证书（禁用 HTTP/3 与现有 HY2 `UDP 443` 零冲突）。
 - **零误报原生反向隧道**：使用微软原生签名 OpenSSH (`ssh.exe -N -T -R 127.0.0.1:18080:127.0.0.1:8765 zgo-hk`) 配合 `zgo-hk` `sshd` 保活（`ClientAliveInterval 15`, `ClientAliveCountMax 2`）、无窗口 `pythonw.exe` 智能退避守护（Named Mutex 单实例锁 + 孤儿 `ssh.exe` 自动清理 + 公共 Win32 `KILL_ON_JOB_CLOSE` Job Object 托管），规避 Defender 误报并彻底杜绝端口冲突与孤儿进程。
 - **图片提速 30–200 倍 + 剪贴板/桌面对话直达**：全局 `ImageOptimizationMiddleware` 与 `read_image_fast` 支持本地图片、`clipboard`（`Win+Shift+S` 剪贴板）与 `screen`（直出 WebP 跳过 PNG 中转，支持 `crop=[x,y,w,h]` 与 `all_screens`），编码低至 **60–70 ms**，直连 `38.175.199.237` 上传并返回 10 分钟 TTL `https://lzx-mcp-hk.duckdns.org/i/<id>.webp` 临时短链（`systemd timer` 每 5 分钟自动清理）。
-- **上下文极简 + 本地 Agent 级 V5 体验（精确暴露 8 个工具，节省 93%+ Token 且 100% 兼容 Gemini 安全策略）**：
+- **上下文极简 + 本地 Agent 级 V7 体验（精确暴露 8 个工具，节省 93%+ Token 且 100% 兼容 Gemini 安全策略）**：
   - **5 个高频直通工具**：
     - `shell_run`：持久 ConPTY（移除 `PSReadLine` + UTF-8 Base64 点源单行执行，多行/引号/here-string/局部变量零回显零丢行）+ PowerShell `[Diagnostics.Stopwatch]` 精确计时 + 干净超时轮询 + `raw_stdin=True` 交互式 REPL（`python -i` / `Read-Host`）+ `interrupt=True` Ctrl+C + `close=True` 立即释放会话 + RTK 风格 `compact=True` 输出降噪（测试/包安装/`git diff`/编译告警）+ 30 分钟闲置 GC；
     - `read_file`：行号分页 + >1 MB 流式切片防 OOM + `start_line < 0` 反向 tail + `outline=True` `<5 ms` AST/正则/Markdown 代码大纲（`.py/.ts/.js/.go/.rs/.ps1/.c/.h/.cpp/.hpp/.md`）+ `paths=[...]` 单次 RTT 批量读 + 递归目录树（自动跳过 `.git`/`.venv`/`__pycache__`/`.secrets` 并附带 `git status`/提交/文档索引）+ 分页 `.pdf`/`.docx`/`.xlsx`（支持 `#Sheet!A1:D50` 锚点区间）抽取；

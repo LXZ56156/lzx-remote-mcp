@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import ctypes
+from ctypes import wintypes
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -32,6 +34,7 @@ if sys.platform == "win32":
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StdioTransport
 from fastmcp.server import create_proxy
+from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.server.transforms import Visibility
 from fastmcp.tools import ToolResult
 from mcp.types import TextContent, ToolAnnotations
@@ -54,7 +57,7 @@ from .config import (
     load_browser_allowlist,
     load_secrets,
 )
-from .core_tools import READ_ONLY_ANNOTATIONS, register_core_tools
+from .core_tools import READ_ONLY_ANNOTATIONS, get_core_tools_stats, register_core_tools
 from .image_middleware import ImageOptimizationMiddleware, ImagePipeline
 from .lazy_serena import LazySerenaManager, build_lazy_serena_server
 from .oauth_provider import PersistentNonRotatingOAuthProvider
@@ -170,6 +173,65 @@ def _try_parse_json(text: str) -> Any:
         return None
 
 
+def _get_process_rss_mb() -> float | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        counters = _PROCESS_MEMORY_COUNTERS()
+        counters.cb = ctypes.sizeof(counters)
+        ok = psapi.GetProcessMemoryInfo(
+            kernel32.GetCurrentProcess(),
+            ctypes.byref(counters),
+            counters.cb,
+        )
+        if ok:
+            return round(counters.WorkingSetSize / (1024 * 1024), 1)
+    except Exception:
+        pass
+    return None
+
+
+class _GatewayActivityMiddleware(Middleware):
+    """Tracks gateway-wide tool activity (for CUA conditional keepalive) and lightweight per-tool metrics."""
+
+    def __init__(self, on_activity: Any, tool_counts: dict[str, int], error_counter: list[int]) -> None:
+        self._on_activity = on_activity
+        self._tool_counts = tool_counts
+        self._error_counter = error_counter
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next):
+        self._on_activity()
+        name = str(getattr(context.message, "name", "") or "unknown")
+        self._tool_counts[name] = self._tool_counts.get(name, 0) + 1
+        try:
+            result = await call_next(context)
+            if isinstance(result, ToolResult) and getattr(result, "is_error", False):
+                self._error_counter[0] += 1
+            return result
+        except Exception:
+            self._error_counter[0] += 1
+            raise
+
+
 def build_gateway() -> FastMCP:
     secrets = load_secrets()
 
@@ -202,9 +264,16 @@ def build_gateway() -> FastMCP:
     cua_warmed = False
     cua_warmup_ms: float | None = None
     cua_last_active_at: float = 0.0
-    last_gateway_activity_at: float = time.monotonic()
+    gateway_started_at: float = time.monotonic()
+    last_gateway_activity_at: float = gateway_started_at
+    tool_call_counts: dict[str, int] = {}
+    tool_error_counter: list[int] = [0]
     cua_warmup_task: asyncio.Task[None] | None = None
     cua_keepalive_task: asyncio.Task[None] | None = None
+
+    def _touch_gateway_activity() -> None:
+        nonlocal last_gateway_activity_at
+        last_gateway_activity_at = time.monotonic()
 
     @asynccontextmanager
     async def gateway_lifespan(_server: FastMCP):
@@ -276,14 +345,17 @@ def build_gateway() -> FastMCP:
             "to invoke allowlisted Edge browser (browser_*, including browser_codex_user_tabs + browser_codex_claim_tab), desktop CUA (desktop_*), and lazy Serena LSP (serena_*, session auto-injected) tools."
         ),
         auth=oauth_provider,
-        middleware=[ImageOptimizationMiddleware(image_pipeline)],
+        middleware=[
+            _GatewayActivityMiddleware(_touch_gateway_activity, tool_call_counts, tool_error_counter),
+            ImageOptimizationMiddleware(image_pipeline),
+        ],
         lifespan=gateway_lifespan,
     )
 
     # 1. High-frequency direct tools (5 tools, zero discovery overhead)
     register_core_tools(mcp, shell_pool=shell_pool, image_pipeline=image_pipeline)
 
-    # 2. Internal subsystem hub (browser 14 + desktop CUA 14 + lazy Serena 23 = 51 structured subtools)
+    # 2. Internal subsystem hub (browser 16 + desktop CUA 14 + lazy Serena 23 = 53 structured subtools)
     sub_hub = FastMCP(name="lzx-subsystems")
     mounted_subsystems: list[str] = []
 
@@ -536,12 +608,19 @@ def build_gateway() -> FastMCP:
 
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(_request: Request) -> JSONResponse:
-        cua_idle = round(time.monotonic() - cua_last_active_at, 1) if cua_last_active_at > 0 else None
+        now_m = time.monotonic()
+        cua_idle = round(now_m - cua_last_active_at, 1) if cua_last_active_at > 0 else None
         return JSONResponse(
             {
                 "ok": True,
                 "service": "lzx-remote-mcp",
                 "public_base_url": PUBLIC_BASE_URL,
+                "uptime_sec": round(now_m - gateway_started_at, 1),
+                "process_rss_mb": _get_process_rss_mb(),
+                "tool_calls_total": sum(tool_call_counts.values()),
+                "tool_errors_total": tool_error_counter[0],
+                "tool_call_counts": dict(tool_call_counts),
+                "core_tools": get_core_tools_stats(),
                 "subsystems": mounted_subsystems,
                 "cached_subtools": len(subtools_cache_list) if subtools_cache_list is not None else 0,
                 "cua_warmed": cua_warmed,
