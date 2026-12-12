@@ -69,24 +69,29 @@ from .shell_pool import ConPTYShellPool
 from .win_job import bind_current_process_to_kill_on_close_job
 
 _LOG_DIR = PROJECT_ROOT / "logs"
-_LOG_DIR.mkdir(parents=True, exist_ok=True)
-_log_handlers: list[logging.Handler] = [
-    RotatingFileHandler(
-        _LOG_DIR / "gateway.log",
-        maxBytes=10 * 1024 * 1024,
-        backupCount=2,
-        encoding="utf-8",
-    )
-]
-if sys.stderr is not None:
-    _log_handlers.append(logging.StreamHandler())
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=_log_handlers,
-)
+UVICORN_KEEP_ALIVE_SEC = 120
 log = logging.getLogger("lzx-remote-mcp")
+
+
+def _configure_logging() -> None:
+    _LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_handlers: list[logging.Handler] = [
+        RotatingFileHandler(
+            _LOG_DIR / "gateway.log",
+            maxBytes=10 * 1024 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        )
+    ]
+    if sys.stderr is not None:
+        log_handlers.append(logging.StreamHandler())
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=log_handlers,
+        force=True,
+    )
 
 SUBTOOL_CALL_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=False,
@@ -1018,6 +1023,7 @@ def main() -> None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    _configure_logging()
     bind_current_process_to_kill_on_close_job(logger=log)
     mcp = build_gateway()
     app = mcp.http_app(
@@ -1027,15 +1033,17 @@ def main() -> None:
         session_idle_timeout=1800.0,
     )
     log.info(
-        "Starting LZX Remote MCP Gateway on http://%s:%d/mcp (public: %s/mcp, stateful session_idle_timeout=1800s)",
+        "Starting LZX Remote MCP Gateway on http://%s:%d/mcp (public: %s/mcp, stateful session_idle_timeout=1800s, keepalive=%ds)",
         LISTEN_HOST,
         LISTEN_PORT,
         PUBLIC_BASE_URL,
+        UVICORN_KEEP_ALIVE_SEC,
     )
     uvicorn.run(
         app,
         host=LISTEN_HOST,
         port=LISTEN_PORT,
+        timeout_keep_alive=UVICORN_KEEP_ALIVE_SEC,
         log_level="info",
         access_log=True,
     )

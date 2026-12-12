@@ -101,23 +101,51 @@ try {
     try {
       $tcp = $null
       $ssl = $null
+      $tlsVia = "direct"
+      $issuerStr = $null
+      $notAfter = $null
       try {
         $tcp = [System.Net.Sockets.TcpClient]::new("lzx-mcp-hk.duckdns.org", 443)
         $ssl = [System.Net.Security.SslStream]::new($tcp.GetStream(), $false)
         $ssl.AuthenticateAsClient("lzx-mcp-hk.duckdns.org")
       } catch {
-        if ($ssl) { $ssl.Dispose() }
-        if ($tcp) { $tcp.Dispose() }
-        # Fallback: direct connect to zgo-hk IP with SNI to bypass local proxy/Fake-IP
-        $tcp = [System.Net.Sockets.TcpClient]::new("38.175.199.237", 443)
-        $ssl = [System.Net.Security.SslStream]::new($tcp.GetStream(), $false)
-        $ssl.AuthenticateAsClient("lzx-mcp-hk.duckdns.org")
+        if ($ssl) { $ssl.Dispose(); $ssl = $null }
+        if ($tcp) { $tcp.Dispose(); $tcp = $null }
+        try {
+          # Fallback 1: direct connect to zgo-hk IP with SNI to bypass local proxy/Fake-IP
+          $tcp = [System.Net.Sockets.TcpClient]::new("38.175.199.237", 443)
+          $ssl = [System.Net.Security.SslStream]::new($tcp.GetStream(), $false)
+          $ssl.AuthenticateAsClient("lzx-mcp-hk.duckdns.org")
+          $tlsVia = "direct IP + SNI"
+        } catch {
+          if ($ssl) { $ssl.Dispose(); $ssl = $null }
+          if ($tcp) { $tcp.Dispose(); $tcp = $null }
+          # Fallback 2: query local Caddy cert on zgo-hk via SSH when ISP/proxy resets duckdns.org SNI
+          $sshOut = & ssh -o ConnectTimeout=5 -o BatchMode=yes zgo-hk "openssl s_client -servername lzx-mcp-hk.duckdns.org -connect 127.0.0.1:443 </dev/null 2>/dev/null | openssl x509 -noout -issuer -enddate" 2>$null
+          if ($LASTEXITCODE -eq 0 -and $sshOut) {
+            foreach ($line in $sshOut) {
+              if ($line -match '^issuer=(.+)$') { $issuerStr = $matches[1].Trim() }
+              elseif ($line -match '^notAfter=(.+)$') {
+                $rawDate = ($matches[1].Trim() -replace '\s+', ' ') -replace '\s+GMT$', ''
+                $notAfter = [datetime]::ParseExact($rawDate, "MMM d HH:mm:ss yyyy", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal)
+              }
+            }
+            $tlsVia = "zgo-hk SSH fallback"
+          } else {
+            throw
+          }
+        }
       }
-      $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($ssl.RemoteCertificate)
-      $daysLeft = [Math]::Round(($cert.NotAfter - (Get-Date)).TotalDays, 2)
-      Write-Host "  Issuer: $($cert.Issuer)"
-      Write-Host "  Valid Until: $($cert.NotAfter.ToString('yyyy-MM-dd HH:mm:ss')) ($daysLeft days left)" -ForegroundColor Green
-      $ssl.Dispose(); $tcp.Dispose()
+      if ($ssl -and $ssl.RemoteCertificate) {
+        $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($ssl.RemoteCertificate)
+        $issuerStr = $cert.Issuer
+        $notAfter = $cert.NotAfter
+        $ssl.Dispose(); $tcp.Dispose()
+      }
+      if ($null -eq $notAfter) { throw "Unable to parse certificate expiry." }
+      $daysLeft = [Math]::Round(($notAfter - (Get-Date)).TotalDays, 2)
+      Write-Host "  Issuer: $issuerStr (via $tlsVia)"
+      Write-Host "  Valid Until: $($notAfter.ToString('yyyy-MM-dd HH:mm:ss')) ($daysLeft days left)" -ForegroundColor Green
     } catch {
       Write-Host "  TLS Check Failed: $($_.Exception.Message)" -ForegroundColor Red
     }

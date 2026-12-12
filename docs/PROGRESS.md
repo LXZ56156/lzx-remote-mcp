@@ -133,3 +133,7 @@
     - `gateway/core_tools.py`：同步更新 `shell_run` 与 `read_file` 的 `redact_secrets` docstring 描述与当前 `False` 默认值一致。
     - `scripts/status.ps1`：`[2]` 公网 `/healthz` 探测增加 `curl.exe --resolve` 与本地 `127.0.0.1:8765/healthz` 回退，`[3]` TLS 证书检测增加直连 `38.175.199.237` + SNI 兜底。
     - `tests/test_v8_unit.py`：新增 `test_interrupt_strips_internal_sentinels_and_silences_progress`（全量单测 **32/32 PASS**），通过冷备通道平滑重启网关后经真机逐项复验通过。
+  - **真机全量压测稳定性补丁（3 项闭环，33/33 单测 + 24/24 E2E + 重启复验 PASS）**：
+    - `gateway/server.py`：`uvicorn.run` 新增 `timeout_keep_alive=120`（`UVICORN_KEEP_ALIVE_SEC`，高于 Caddy `keepalive 90s`），根治跨隧道空闲连接临界关闭导致的偶发 Caddy `502 Bad Gateway`；将 `RotatingFileHandler` 日志初始化由模块顶层迁入 `main()` 的 `_configure_logging()`，彻底隔离单元测试与生产 `logs/gateway.log`。
+    - `scripts/status.ps1`：`[3]` TLS 证书检测新增 `ssh zgo-hk` 本地 `openssl` 回退，在直连 `duckdns.org` SNI 受阻环境下仍可准确输出证书签发方与剩余天数。
+    - `tests/test_v8_unit.py`：新增 `test_server_keepalive_and_no_import_time_file_handler` 回归测试（33/33 PASS，`gateway.log` 增量 0 行）。

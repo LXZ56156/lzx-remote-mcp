@@ -195,6 +195,19 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             await pool.run("", session="ut_v8_sent", close=True)
             pool.close_all()
 
+    def test_server_keepalive_and_no_import_time_file_handler(self) -> None:
+        import logging
+        from logging.handlers import RotatingFileHandler
+        import gateway.server as srv
+
+        self.assertGreaterEqual(srv.UVICORN_KEEP_ALIVE_SEC, 120)
+        root_handlers = logging.getLogger().handlers
+        gw_log_handlers = [
+            h for h in root_handlers
+            if isinstance(h, RotatingFileHandler) and str(getattr(h, "baseFilename", "")).endswith("gateway.log")
+        ]
+        self.assertEqual(gw_log_handlers, [], "Importing gateway.server must not attach RotatingFileHandler to gateway.log")
+
 
 if __name__ == "__main__":
     unittest.main()
