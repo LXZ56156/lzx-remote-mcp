@@ -128,3 +128,8 @@
     - `gateway/shell_pool.py`：停用 `check_command_safety` 命令黑名单拦截。
     - `gateway/server.py`：移除 `_OriginGuardASGI` 包裹；`SUBTOOL_CALL_ANNOTATIONS` 改为 `openWorldHint=False`（保留 OAuth 2.1、`/healthz?detail=1` 匿名隐私隔离与 `logs/audit.jsonl` 脱敏审计）。
     - 同步更新 `tests/test_v7_unit.py`、`tests/test_v9_deep_sim.py`、`scripts/e2e_verify.py`、`README.md` 并重启网关全量回归通过。
+  - **深度真机全量体检修复（4 项闭环，32/32 单测 + 24/24 E2E + 重启实机复验 PASS）**：
+    - `gateway/shell_pool.py`：新增 `_strip_internal_sentinels` 在 `interrupt=True` 排空缓冲时剥离残留 `__LZX_START_*`/`__LZX_END_*` 哨兵并同步 `cwd`；ConPTY `_spawn_async` 初始化脚本补齐 `$ProgressPreference = 'SilentlyContinue'`，消除 `Invoke-WebRequest` 等进度条文本污染。
+    - `gateway/core_tools.py`：同步更新 `shell_run` 与 `read_file` 的 `redact_secrets` docstring 描述与当前 `False` 默认值一致。
+    - `scripts/status.ps1`：`[2]` 公网 `/healthz` 探测增加 `curl.exe --resolve` 与本地 `127.0.0.1:8765/healthz` 回退，`[3]` TLS 证书检测增加直连 `38.175.199.237` + SNI 兜底。
+    - `tests/test_v8_unit.py`：新增 `test_interrupt_strips_internal_sentinels_and_silences_progress`（全量单测 **32/32 PASS**），通过冷备通道平滑重启网关后经真机逐项复验通过。
