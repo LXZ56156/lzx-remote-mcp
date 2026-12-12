@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 import ctypes
 from ctypes import wintypes
@@ -91,11 +92,79 @@ SUBTOOL_CALL_ANNOTATIONS = ToolAnnotations(
     openWorldHint=True,
 )
 
+_STEP_RE_PREFIX_RE = re.compile(r"\$(?:steps\[(-?\d+)\]|prev)\.re\(")
 _STEP_REF_RE = re.compile(
     r"\$(?:steps\[(-?\d+)\]|prev)\.(text|json|int|num)((?:\.[A-Za-z_][A-Za-z0-9_-]*|\[-?\d+\])*)"
 )
 _PATH_TOKEN_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_-]*)|\[(-?\d+)\]")
 _FIRST_INT_RE = re.compile(r"-?\d+")
+
+
+def _eval_step_re_expr(idx_str: str | None, raw_pat: str, full_expr: str, step_outputs: list[dict[str, Any]]) -> str:
+    if not step_outputs:
+        raise ValueError(f"Cannot resolve '{full_expr}': no previous steps executed yet.")
+    idx = int(idx_str) if idx_str is not None else -1
+    try:
+        entry = step_outputs[idx]
+    except IndexError as exc:
+        raise ValueError(f"Step reference '{full_expr}' out of range (executed={len(step_outputs)}).") from exc
+    pat = raw_pat.strip()
+    if len(pat) >= 2 and pat[0] == pat[-1] and pat[0] in ("'", '"'):
+        pat = pat[1:-1]
+    try:
+        m = re.search(pat, entry["text"], re.DOTALL)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex '{pat}' in '{full_expr}': {exc}") from exc
+    if not m:
+        raise ValueError(f"Regex '{pat}' did not match step {idx} output.")
+    return m.group(1) if m.lastindex and m.lastindex >= 1 else m.group(0)
+
+
+def _scan_re_close_paren(text: str, start: int) -> int:
+    """Find the matching closing ')' for `.re(...)`, respecting quotes, escapes, and nested parentheses."""
+    depth = 1
+    in_quote: str | None = None
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if in_quote:
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ("'", '"') and i == start:
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def _replace_step_re_refs(text: str, step_outputs: list[dict[str, Any]]) -> str:
+    if ".re(" not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    for m in _STEP_RE_PREFIX_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        close_idx = _scan_re_close_paren(text, m.end())
+        if close_idx == -1:
+            raise ValueError(f"Unterminated .re(...) expression starting at '{text[m.start():m.start()+32]}'.")
+        parts.append(text[pos : m.start()])
+        raw_pat = text[m.end() : close_idx]
+        full_expr = text[m.start() : close_idx + 1]
+        parts.append(_eval_step_re_expr(m.group(1), raw_pat, full_expr, step_outputs))
+        pos = close_idx + 1
+    parts.append(text[pos:])
+    return "".join(parts)
 
 
 def _eval_step_ref(match: re.Match[str], step_outputs: list[dict[str, Any]]) -> Any:
@@ -149,13 +218,15 @@ def _resolve_step_templates(obj: Any, step_outputs: list[dict[str, Any]]) -> Any
         if "$" not in obj:
             return obj
 
+        out = _replace_step_re_refs(obj, step_outputs)
+
         def _repl(m: re.Match[str]) -> str:
             val = _eval_step_ref(m, step_outputs)
             if isinstance(val, (dict, list)):
                 return json.dumps(val, ensure_ascii=False)
             return str(val)
 
-        return _STEP_REF_RE.sub(_repl, obj)
+        return _STEP_REF_RE.sub(_repl, out)
     if isinstance(obj, list):
         return [_resolve_step_templates(x, step_outputs) for x in obj]
     if isinstance(obj, dict):
@@ -210,26 +281,111 @@ def _get_process_rss_mb() -> float | None:
     return None
 
 
-class _GatewayActivityMiddleware(Middleware):
-    """Tracks gateway-wide tool activity (for CUA conditional keepalive) and lightweight per-tool metrics."""
+_SENSITIVE_ARG_RE = re.compile(r"(?i)(token|secret|passcode|password|auth|cookie|key)")
 
-    def __init__(self, on_activity: Any, tool_counts: dict[str, int], error_counter: list[int]) -> None:
+
+def _summarize_args(arguments: Any) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in list(arguments.items())[:8]:
+        ks = str(k)
+        if _SENSITIVE_ARG_RE.search(ks):
+            out[ks] = "***"
+        elif isinstance(v, str):
+            out[ks] = v if len(v) <= 80 else v[:77] + "..."
+        elif isinstance(v, (int, float, bool)) or v is None:
+            out[ks] = v
+        elif isinstance(v, list):
+            out[ks] = f"<list:{len(v)}>"
+        elif isinstance(v, dict):
+            out[ks] = f"<dict:{len(v)}>"
+        else:
+            out[ks] = type(v).__name__
+    return out
+
+
+def _result_is_logical_error(result: Any) -> bool:
+    if not isinstance(result, ToolResult):
+        return False
+    if getattr(result, "is_error", False):
+        return True
+    sc = getattr(result, "structured_content", None)
+    if isinstance(sc, dict) and sc.get("ok") is False:
+        return True
+    blocks = getattr(result, "content", None) or []
+    if blocks:
+        first = blocks[0]
+        if getattr(first, "type", "") == "text":
+            txt = (getattr(first, "text", "") or "").lstrip()
+            if txt.startswith("{") and ('"ok":false' in txt[:160] or '"ok": false' in txt[:160]):
+                parsed = _try_parse_json(txt)
+                if isinstance(parsed, dict) and parsed.get("ok") is False:
+                    return True
+    return False
+
+
+class _GatewayActivityMiddleware(Middleware):
+    """Tracks gateway-wide tool activity, accurate logical/exception error rates,
+    per-tool latency stats, and a bounded 100-entry recent call ring buffer."""
+
+    def __init__(
+        self,
+        on_activity: Any,
+        tool_counts: dict[str, int],
+        tool_error_counts: dict[str, int],
+        tool_latency: dict[str, dict[str, float]],
+        error_counter: list[int],
+        recent_calls: deque[dict[str, Any]],
+    ) -> None:
         self._on_activity = on_activity
         self._tool_counts = tool_counts
+        self._tool_error_counts = tool_error_counts
+        self._tool_latency = tool_latency
         self._error_counter = error_counter
+        self._recent_calls = recent_calls
+
+    def _record_latency(self, name: str, elapsed_ms: float) -> None:
+        stat = self._tool_latency.get(name)
+        if stat is None:
+            self._tool_latency[name] = {"count": 1.0, "total_ms": elapsed_ms, "max_ms": elapsed_ms}
+        else:
+            stat["count"] += 1.0
+            stat["total_ms"] += elapsed_ms
+            if elapsed_ms > stat["max_ms"]:
+                stat["max_ms"] = elapsed_ms
 
     async def on_call_tool(self, context: MiddlewareContext, call_next):
         self._on_activity()
         name = str(getattr(context.message, "name", "") or "unknown")
+        args_preview = _summarize_args(getattr(context.message, "arguments", None))
         self._tool_counts[name] = self._tool_counts.get(name, 0) + 1
+        t0 = time.perf_counter()
+        ok = True
         try:
             result = await call_next(context)
-            if isinstance(result, ToolResult) and getattr(result, "is_error", False):
+            if _result_is_logical_error(result):
+                ok = False
                 self._error_counter[0] += 1
+                self._tool_error_counts[name] = self._tool_error_counts.get(name, 0) + 1
             return result
         except Exception:
+            ok = False
             self._error_counter[0] += 1
+            self._tool_error_counts[name] = self._tool_error_counts.get(name, 0) + 1
             raise
+        finally:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+            self._record_latency(name, elapsed_ms)
+            self._recent_calls.append(
+                {
+                    "ts": round(time.time(), 1),
+                    "tool": name,
+                    "ok": ok,
+                    "elapsed_ms": elapsed_ms,
+                    "args": args_preview,
+                }
+            )
 
 
 def build_gateway() -> FastMCP:
@@ -261,14 +417,20 @@ def build_gateway() -> FastMCP:
         )
 
     cua_mounted = False
+    browser_mounted = False
     cua_warmed = False
     cua_warmup_ms: float | None = None
+    browser_warmed = False
+    browser_warmup_ms: float | None = None
     cua_last_active_at: float = 0.0
     gateway_started_at: float = time.monotonic()
     last_gateway_activity_at: float = gateway_started_at
     tool_call_counts: dict[str, int] = {}
+    tool_error_counts: dict[str, int] = {}
+    tool_latency_stats: dict[str, dict[str, float]] = {}
     tool_error_counter: list[int] = [0]
-    cua_warmup_task: asyncio.Task[None] | None = None
+    recent_tool_calls: deque[dict[str, Any]] = deque(maxlen=100)
+    subsystems_warmup_task: asyncio.Task[None] | None = None
     cua_keepalive_task: asyncio.Task[None] | None = None
 
     def _touch_gateway_activity() -> None:
@@ -277,16 +439,13 @@ def build_gateway() -> FastMCP:
 
     @asynccontextmanager
     async def gateway_lifespan(_server: FastMCP):
-        nonlocal cua_warmup_task, cua_keepalive_task
+        nonlocal subsystems_warmup_task, cua_keepalive_task
         shell_pool.start_reaper()
-        if cua_mounted:
-            async def _warmup_cua() -> None:
+        if cua_mounted or browser_mounted:
+            async def _warmup_one_cua() -> None:
                 nonlocal cua_warmed, cua_warmup_ms, cua_last_active_at
                 try:
-                    await asyncio.sleep(3.0)
                     t_w = time.perf_counter()
-                    # Call desktop_list_windows (read-only) to fully warm both the Node MCP wrapper
-                    # and the underlying @oai/sky native binary so first user call is <200ms.
                     await sub_hub.call_tool("desktop_list_windows", {})
                     cua_warmed = True
                     cua_warmup_ms = round((time.perf_counter() - t_w) * 1000, 1)
@@ -297,6 +456,35 @@ def build_gateway() -> FastMCP:
                 except Exception as exc:
                     log.warning("codex-cua silent warmup skipped: %s", exc)
 
+            async def _warmup_one_browser() -> None:
+                nonlocal browser_warmed, browser_warmup_ms
+                try:
+                    t_b = time.perf_counter()
+                    await sub_hub.call_tool("browser_codex_doctor", {})
+                    browser_warmed = True
+                    browser_warmup_ms = round((time.perf_counter() - t_b) * 1000, 1)
+                    log.info("codex-browser silent warmup completed in %.1f ms", browser_warmup_ms)
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    log.warning("codex-browser silent warmup skipped: %s", exc)
+
+            async def _warmup_subsystems() -> None:
+                try:
+                    await asyncio.sleep(2.5)
+                    tasks = []
+                    if cua_mounted:
+                        tasks.append(_warmup_one_cua())
+                    if browser_mounted:
+                        tasks.append(_warmup_one_browser())
+                    if tasks:
+                        await asyncio.gather(*tasks)
+                except asyncio.CancelledError:
+                    return
+
+            subsystems_warmup_task = asyncio.create_task(_warmup_subsystems(), name="subsystems-warmup")
+
+        if cua_mounted:
             async def _keepalive_cua() -> None:
                 nonlocal cua_last_active_at
                 try:
@@ -316,14 +504,13 @@ def build_gateway() -> FastMCP:
                 except asyncio.CancelledError:
                     return
 
-            cua_warmup_task = asyncio.create_task(_warmup_cua(), name="codex-cua-warmup")
             cua_keepalive_task = asyncio.create_task(_keepalive_cua(), name="codex-cua-keepalive")
         try:
             yield
         finally:
             log.info("Shutting down LZX Remote MCP Gateway resources...")
-            if cua_warmup_task is not None and not cua_warmup_task.done():
-                cua_warmup_task.cancel()
+            if subsystems_warmup_task is not None and not subsystems_warmup_task.done():
+                subsystems_warmup_task.cancel()
             if cua_keepalive_task is not None and not cua_keepalive_task.done():
                 cua_keepalive_task.cancel()
             shell_pool.close_all()
@@ -336,17 +523,24 @@ def build_gateway() -> FastMCP:
         instructions=(
             "LZX self-hosted Windows 11 Remote MCP Gateway (8 tools). "
             "Use direct tools for everyday work: "
-            "shell_run (persistent ConPTY, clean multi-line PowerShell, accurate Stopwatch elapsed_ms, clean timeout polling, raw_stdin=True interactive REPL, close=True session release, RTK-style compact output for tests/installs/git diff/builds), "
-            "read_file (line pagination, >1MB streaming, start_line<0 reverse tail, outline=True <5ms AST/regex/Markdown skeleton for .py/.ts/.js/.go/.rs/.ps1/.c/.cpp/.md, paths=[...] batch read, recursive directory tree with git context & .secrets skip, and paginated .pdf/.docx/.xlsx including '#Sheet!A1:D50' ranges), "
-            "write_or_edit_file (atomic os.replace writes & CRLF-safe append, LF/CRLF & BOM preservation, indent-adaptive whitespace-tolerant fallback, CAS warning / strict_cas, mode='undo' rollback, unified diff + zero-disk syntax verify), "
+            "shell_run (persistent ConPTY, clean multi-line PowerShell, accurate Stopwatch elapsed_ms, clean timeout polling, zero-false-timeout concurrent interrupt=True, raw_stdin=True interactive REPL, close=True session release, RTK-style compact output for tests/installs/git diff/builds), "
+            "read_file (line pagination, >1MB streaming, start_line<0 reverse tail, outline=True <5ms AST/regex/Markdown skeleton for .py/.ts/.js/.go/.rs/.ps1/.c/.cpp/.md, paths=[...] concurrent batch read with water-filling budget redistribution, recursive directory tree with git context & .secrets skip, and paginated .pdf/.docx/.xlsx including '#Sheet!A1:D50' ranges), "
+            "write_or_edit_file (atomic os.replace writes & CRLF-safe append, mode='mkdir'/'move', native .xlsx/#Sheet!A1:C5 range write, LF/CRLF & BOM preservation, indent-adaptive whitespace-tolerant fallback, CAS warning / strict_cas, mode='undo' rollback, unified diff + zero-disk syntax verify including PowerShell .ps1 AST), "
             "search_files (rg/fd/Python with unified ignore_case, context_lines=0..10, dynamic max-count, glob, include_hidden, literal, auto-excluding .git/__pycache__/node_modules/.venv/.secrets), and "
             "read_image_fast (direct WebP + 10-min HTTPS short URL for files, 'clipboard', or 'screen' with optional crop=[x,y,w,h] & all_screens). "
-            "Use search, get_schema, and call_subtool (supports single tool_name or multi-step local pipeline via steps=[{tool_name, arguments}] with $steps[i].text / $steps[i].json.a.b[0] / $prev.json.xxx variable passing) "
+            "Use search, get_schema, and call_subtool (supports single tool_name or multi-step local pipeline via steps=[{tool_name, arguments}] or {'sleep_ms': N} with $steps[i].text / $steps[i].json.a.b[0] / $steps[i].re(pattern) / $prev.* variable passing) "
             "to invoke allowlisted Edge browser (browser_*, including browser_codex_user_tabs + browser_codex_claim_tab), desktop CUA (desktop_*), and lazy Serena LSP (serena_*, session auto-injected) tools."
         ),
         auth=oauth_provider,
         middleware=[
-            _GatewayActivityMiddleware(_touch_gateway_activity, tool_call_counts, tool_error_counter),
+            _GatewayActivityMiddleware(
+                _touch_gateway_activity,
+                tool_call_counts,
+                tool_error_counts,
+                tool_latency_stats,
+                tool_error_counter,
+                recent_tool_calls,
+            ),
             ImageOptimizationMiddleware(image_pipeline),
         ],
         lifespan=gateway_lifespan,
@@ -370,6 +564,7 @@ def build_gateway() -> FastMCP:
         browser_proxy.add_transform(Visibility(False, components={"tool"}, match_all=True))
         browser_proxy.add_transform(Visibility(True, names=set(allowed_tools), components={"tool"}))
         sub_hub.mount(browser_proxy, namespace="browser")
+        browser_mounted = True
         mounted_subsystems.append(f"codex-browser({len(allowed_tools)} allowlisted)")
         log.info("Mounted codex-browser into subsystem hub (%d allowlisted tools)", len(allowed_tools))
     else:
@@ -508,6 +703,23 @@ def build_gateway() -> FastMCP:
             success_count = 0
 
             for idx, step in enumerate(steps):
+                if "sleep_ms" in step and not (step.get("tool_name") or step.get("name")):
+                    t_step = time.perf_counter()
+                    sleep_ms = max(1, min(int(step["sleep_ms"]), 10000))
+                    await asyncio.sleep(sleep_ms / 1000.0)
+                    step_outputs.append({"text": f"slept {sleep_ms}ms", "json": {"slept_ms": sleep_ms}})
+                    step_summaries.append(
+                        {
+                            "step": idx + 1,
+                            "tool_name": "sleep",
+                            "ok": True,
+                            "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
+                            "output": f"slept {sleep_ms}ms",
+                        }
+                    )
+                    success_count += 1
+                    continue
+
                 s_name = str(step.get("tool_name") or step.get("name") or "").strip()
                 raw_args = step.get("arguments") or {}
                 if not s_name or s_name not in tool_map:
@@ -542,6 +754,8 @@ def build_gateway() -> FastMCP:
                     parsed_json = _try_parse_json(combined_full)
                     if parsed_json is None and getattr(s_res, "structured_content", None) is not None:
                         parsed_json = s_res.structured_content
+                    if not s_is_err and isinstance(parsed_json, dict) and parsed_json.get("ok") is False:
+                        s_is_err = True
                     step_outputs.append({"text": combined_full, "json": parsed_json})
 
                     combined = combined_full
@@ -607,29 +821,41 @@ def build_gateway() -> FastMCP:
         return await sub_hub.call_tool(tool_name, arguments or {})
 
     @mcp.custom_route("/healthz", methods=["GET"])
-    async def healthz(_request: Request) -> JSONResponse:
+    async def healthz(request: Request) -> JSONResponse:
         now_m = time.monotonic()
         cua_idle = round(now_m - cua_last_active_at, 1) if cua_last_active_at > 0 else None
-        return JSONResponse(
-            {
-                "ok": True,
-                "service": "lzx-remote-mcp",
-                "public_base_url": PUBLIC_BASE_URL,
-                "uptime_sec": round(now_m - gateway_started_at, 1),
-                "process_rss_mb": _get_process_rss_mb(),
-                "tool_calls_total": sum(tool_call_counts.values()),
-                "tool_errors_total": tool_error_counter[0],
-                "tool_call_counts": dict(tool_call_counts),
-                "core_tools": get_core_tools_stats(),
-                "subsystems": mounted_subsystems,
-                "cached_subtools": len(subtools_cache_list) if subtools_cache_list is not None else 0,
-                "cua_warmed": cua_warmed,
-                "cua_warmup_ms": cua_warmup_ms,
-                "cua_last_active_sec": cua_idle,
-                "conpty": shell_pool.status(),
-                "serena": serena_manager.status() if serena_manager else None,
+        latency_summary = {
+            name: {
+                "avg": round(st["total_ms"] / st["count"], 1) if st["count"] > 0 else 0.0,
+                "max": round(st["max_ms"], 1),
             }
-        )
+            for name, st in tool_latency_stats.items()
+        }
+        payload: dict[str, Any] = {
+            "ok": True,
+            "service": "lzx-remote-mcp",
+            "public_base_url": PUBLIC_BASE_URL,
+            "uptime_sec": round(now_m - gateway_started_at, 1),
+            "process_rss_mb": _get_process_rss_mb(),
+            "tool_calls_total": sum(tool_call_counts.values()),
+            "tool_errors_total": tool_error_counter[0],
+            "tool_call_counts": dict(tool_call_counts),
+            "tool_error_counts": dict(tool_error_counts),
+            "tool_latency_ms": latency_summary,
+            "core_tools": get_core_tools_stats(),
+            "subsystems": mounted_subsystems,
+            "cached_subtools": len(subtools_cache_list) if subtools_cache_list is not None else 0,
+            "cua_warmed": cua_warmed,
+            "cua_warmup_ms": cua_warmup_ms,
+            "cua_last_active_sec": cua_idle,
+            "browser_warmed": browser_warmed,
+            "browser_warmup_ms": browser_warmup_ms,
+            "conpty": shell_pool.status(),
+            "serena": serena_manager.status() if serena_manager else None,
+        }
+        if request.query_params.get("detail", "").lower() in ("1", "true", "yes"):
+            payload["recent_calls"] = list(recent_tool_calls)[-50:]
+        return JSONResponse(payload)
 
     return mcp
 

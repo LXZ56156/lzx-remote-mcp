@@ -64,7 +64,8 @@ try {
       }
       Write-Host "  Subsystems: $($h.subsystems -join ', ')"
       if ($null -ne $h.cached_subtools) {
-        Write-Host "  Cached Subtools: $($h.cached_subtools)"
+        $warmStr = "cua=$($h.cua_warmed)($($h.cua_warmup_ms)ms), browser=$($h.browser_warmed)($($h.browser_warmup_ms)ms)"
+        Write-Host "  Cached Subtools: $($h.cached_subtools) | Warmup: $warmStr"
       }
       if ($h.conpty) {
         $sessList = if ($h.conpty.session_names -and $h.conpty.session_names.Count -gt 0) { $h.conpty.session_names -join ", " } else { "none" }

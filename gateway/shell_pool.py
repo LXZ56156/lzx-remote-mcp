@@ -240,7 +240,11 @@ class PersistentConPTYSession:
     active_started_at: float = 0.0
     active_compact: bool = True
     active_captured: str = ""
+    active_start_found: bool = False
+    active_raw_tail: str = ""
+    active_clean_text: str = ""
     active_polled_clean_offset: int = 0
+    _interrupted_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     def clear_active(self) -> None:
         self.active_token = None
@@ -250,14 +254,67 @@ class PersistentConPTYSession:
         self.active_started_at = 0.0
         self.active_compact = True
         self.active_captured = ""
+        self.active_start_found = False
+        self.active_raw_tail = ""
+        self.active_clean_text = ""
         self.active_polled_clean_offset = 0
 
     def append_active_captured(self, chunk: str) -> None:
-        self.active_captured += chunk
-        if len(self.active_captured) > _MAX_ACTIVE_CAPTURED_CHARS:
-            drop_len = len(self.active_captured) - _TRIM_ACTIVE_CAPTURED_KEEP
-            self.active_captured = self.active_captured[drop_len:]
-            self.active_polled_clean_offset = max(0, self.active_polled_clean_offset - drop_len)
+        """Incrementally append raw ConPTY output and maintain active_clean_text in the exact
+        same coordinate space as active_polled_clean_offset (eliminating ANSI/offset drift on trim)."""
+        if not chunk:
+            return
+        if not self.active_start_found:
+            self.active_captured += chunk
+            if len(self.active_captured) > _MAX_ACTIVE_CAPTURED_CHARS:
+                self.active_captured = self.active_captured[len(self.active_captured) - _TRIM_ACTIVE_CAPTURED_KEEP:]
+            clean_now = strip_ansi(self.active_captured)
+            if self.active_start_marker:
+                idx = clean_now.find(self.active_start_marker)
+                if idx != -1:
+                    after = clean_now[idx + len(self.active_start_marker):]
+                    if after.startswith("\n"):
+                        after = after[1:]
+                    self.active_start_found = True
+                    self.active_clean_text = after
+                    self.active_captured = ""
+                    self.active_raw_tail = ""
+            else:
+                self.active_start_found = True
+                self.active_clean_text = clean_now
+                self.active_captured = ""
+                self.active_raw_tail = ""
+            return
+
+        buf = self.active_raw_tail + chunk
+        # Hold back trailing incomplete ANSI escape sequence (if ESC appears near tail without terminator)
+        esc_pos = buf.rfind("\x1b")
+        if esc_pos != -1 and (len(buf) - esc_pos) <= 32 and not ANSI_ESCAPE_RE.match(buf, esc_pos):
+            ready = buf[:esc_pos]
+            self.active_raw_tail = buf[esc_pos:]
+        else:
+            ready = buf
+            self.active_raw_tail = ""
+
+        if ready:
+            self.active_clean_text += strip_ansi(ready)
+            if len(self.active_clean_text) > _MAX_ACTIVE_CAPTURED_CHARS:
+                drop_len = len(self.active_clean_text) - _TRIM_ACTIVE_CAPTURED_KEEP
+                self.active_clean_text = self.active_clean_text[drop_len:]
+                self.active_polled_clean_offset = max(0, self.active_polled_clean_offset - drop_len)
+
+    def get_active_after_start(self) -> str:
+        if self.active_start_found:
+            if self.active_raw_tail:
+                return self.active_clean_text + strip_ansi(self.active_raw_tail)
+            return self.active_clean_text
+        clean_now = strip_ansi(self.active_captured)
+        if self.active_start_marker:
+            idx = clean_now.find(self.active_start_marker)
+            if idx != -1:
+                after = clean_now[idx + len(self.active_start_marker):]
+                return after[1:] if after.startswith("\n") else after
+        return clean_now
 
     def start_reader(self) -> None:
         def _loop() -> None:
@@ -287,10 +344,16 @@ class PersistentConPTYSession:
     def close(self) -> None:
         self._closed = True
         try:
-            if self.proc.isalive():
+            if hasattr(self.proc, "close"):
+                self.proc.close(force=True)
+            elif self.proc.isalive():
                 self.proc.terminate(force=True)
         except Exception:
-            pass
+            try:
+                if self.proc.isalive():
+                    self.proc.terminate(force=True)
+            except Exception:
+                pass
 
 
 class ConPTYShellPool:
@@ -425,6 +488,7 @@ class ConPTYShellPool:
         # Lock-free concurrent Ctrl+C: interrupt an in-flight command immediately instead of waiting on sess._lock
         if interrupt and sess._lock.locked():
             t0 = time.perf_counter()
+            sess._interrupted_event.set()
             try:
                 sess.proc.write("\x03")
             except Exception as exc:
@@ -479,11 +543,7 @@ class ConPTYShellPool:
                         last_data_at = time.perf_counter()
 
                         if sess.active_token and sess.active_end_re and sess.active_start_marker:
-                            clean_now = strip_ansi(sess.active_captured)
-                            idx = clean_now.find(sess.active_start_marker)
-                            after_start = clean_now[idx + len(sess.active_start_marker):] if idx != -1 else clean_now
-                            if after_start.startswith("\n"):
-                                after_start = after_start[1:]
+                            after_start = sess.get_active_after_start()
                             m = sess.active_end_re.search(after_start)
                             if m:
                                 raw_body = strip_ansi(raw_delta)
@@ -533,7 +593,6 @@ class ConPTYShellPool:
                 poll_deadline = time.perf_counter() + poll_wait
                 if sess.active_token and sess.active_end_re and sess.active_start_marker:
                     first_check = True
-                    clean_now = ""
                     while True:
                         if sess._closed or not sess.proc.isalive():
                             break
@@ -542,11 +601,7 @@ class ConPTYShellPool:
                             sess.append_active_captured(chunk)
                         if chunk or first_check:
                             first_check = False
-                            clean_now = strip_ansi(sess.active_captured)
-                            idx = clean_now.find(sess.active_start_marker)
-                            after_start = clean_now[idx + len(sess.active_start_marker):] if idx != -1 else clean_now
-                            if after_start.startswith("\n"):
-                                after_start = after_start[1:]
+                            after_start = sess.get_active_after_start()
                             m = sess.active_end_re.search(after_start)
                             if m:
                                 raw_body = after_start[:m.start()].rstrip("\n")
@@ -580,12 +635,7 @@ class ConPTYShellPool:
                             break
                         await asyncio.sleep(0.03)
 
-                    if not clean_now:
-                        clean_now = strip_ansi(sess.active_captured)
-                    idx_s = clean_now.find(sess.active_start_marker)
-                    after_s = clean_now[idx_s + len(sess.active_start_marker):] if idx_s != -1 else clean_now
-                    if after_s.startswith("\n"):
-                        after_s = after_s[1:]
+                    after_s = sess.get_active_after_start()
                     partial_raw = after_s[sess.active_polled_clean_offset:].strip()
                     sess.active_polled_clean_offset = len(after_s)
                     out_text, truncated = truncate_output(partial_raw, max_output_chars)
@@ -615,6 +665,7 @@ class ConPTYShellPool:
                 }
 
             sess.clear_active()
+            sess._interrupted_event.clear()
             sess.drain_buffer()
 
             token = secrets.token_hex(6)
@@ -623,7 +674,7 @@ class ConPTYShellPool:
             eol_marker = f"__LZX_EOL_{token}__"
 
             user_b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
-            wrapper_lines = ["$global:LASTEXITCODE = 0"]
+            wrapper_lines = ["$global:LASTEXITCODE = 0", "$__lzx_rc = 1"]
             if cwd:
                 escaped_cwd = cwd.replace("'", "''")
                 wrapper_lines.append(f"Set-Location -LiteralPath '{escaped_cwd}'")
@@ -638,9 +689,10 @@ class ConPTYShellPool:
                     "} catch {",
                     "  [Console]::Error.WriteLine($_.ToString())",
                     "  $__lzx_rc = 1",
+                    "} finally {",
+                    "  $__lzx_sw.Stop()",
+                    f"  Write-Output (('__LZX_END_' + '{token}__:') + $__lzx_rc + ':' + $__lzx_sw.ElapsedMilliseconds + ':' + (Get-Location).Path + (':__LZX_EOL_' + '{token}__'))",
                     "}",
-                    "$__lzx_sw.Stop()",
-                    f"Write-Output (('__LZX_END_' + '{token}__:') + $__lzx_rc + ':' + $__lzx_sw.ElapsedMilliseconds + ':' + (Get-Location).Path + (':__LZX_EOL_' + '{token}__'))",
                 ]
             )
             outer_b64 = base64.b64encode("\n".join(wrapper_lines).encode("utf-8")).decode("ascii")
@@ -650,27 +702,49 @@ class ConPTYShellPool:
 
             sess.proc.write(full_line)
 
-            captured = ""
             deadline = time.perf_counter() + timeout_sec
             end_re = re.compile(
                 rf"{re.escape(end_marker)}:(-?\d*):(\d+):(.*?):{re.escape(eol_marker)}",
                 re.DOTALL,
             )
+            sess.active_token = token
+            sess.active_start_marker = start_marker
+            sess.active_end_re = end_re
+            sess.active_command = command
+            sess.active_started_at = t0
+            sess.active_compact = compact
 
             while time.perf_counter() < deadline:
                 if sess._closed or not sess.proc.isalive():
                     break
+                if sess._interrupted_event.is_set():
+                    await asyncio.sleep(0.20)
+                    trailing = sess.drain_buffer()
+                    if trailing:
+                        sess.append_active_captured(trailing)
+                    after_int = sess.get_active_after_start()
+                    m_int = end_re.search(after_int)
+                    if m_int:
+                        after_int = after_int[:m_int.start()]
+                    partial_int, truncated_int = truncate_output(after_int.strip(), max_output_chars)
+                    sess._interrupted_event.clear()
+                    sess.clear_active()
+                    sess.last_used = time.time()
+                    return {
+                        "ok": False,
+                        "session": session,
+                        "interrupted": True,
+                        "running": False,
+                        "cwd": sess.cwd,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        "truncated": truncated_int,
+                        "output": partial_int,
+                    }
                 chunk = sess.drain_buffer()
                 if chunk:
-                    captured += chunk
-                    if len(captured) > _MAX_ACTIVE_CAPTURED_CHARS:
-                        captured = captured[len(captured) - _TRIM_ACTIVE_CAPTURED_KEEP:]
-                    clean_now = strip_ansi(captured)
-                    idx = clean_now.find(start_marker)
-                    if idx != -1:
-                        after_start = clean_now[idx + len(start_marker):]
-                        if after_start.startswith("\n"):
-                            after_start = after_start[1:]
+                    sess.append_active_captured(chunk)
+                    if sess.active_start_found:
+                        after_start = sess.get_active_after_start()
                         m = end_re.search(after_start)
                         if m:
                             raw_body = after_start[:m.start()].rstrip("\n")
@@ -684,6 +758,7 @@ class ConPTYShellPool:
                             new_cwd = m.group(3).replace("\n", "").strip()
                             sess.cwd = new_cwd
                             sess.last_used = time.time()
+                            sess.clear_active()
                             res: dict[str, Any] = {
                                 "ok": exit_code == 0,
                                 "session": session,
@@ -698,20 +773,9 @@ class ConPTYShellPool:
                             return res
                 await asyncio.sleep(0.03)
 
-            clean_final = strip_ansi(captured)
-            idx = clean_final.find(start_marker)
-            after_start_final = clean_final[idx + len(start_marker):] if idx != -1 else clean_final
-            if after_start_final.startswith("\n"):
-                after_start_final = after_start_final[1:]
+            after_start_final = sess.get_active_after_start()
             partial_raw = after_start_final.strip()
             partial, truncated = truncate_output(partial_raw, max_output_chars)
-            sess.active_token = token
-            sess.active_start_marker = start_marker
-            sess.active_end_re = end_re
-            sess.active_command = command
-            sess.active_started_at = t0
-            sess.active_compact = compact
-            sess.active_captured = captured
             sess.active_polled_clean_offset = len(after_start_final)
             return {
                 "ok": False,

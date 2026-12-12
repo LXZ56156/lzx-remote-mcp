@@ -24,7 +24,7 @@ from fastmcp.tools import ToolResult
 from mcp.types import TextContent, ToolAnnotations
 from PIL import Image, ImageGrab, ImageOps
 
-from .config import SECRETS_DIR
+from .config import SECRETS_DIR, find_pwsh
 from .image_middleware import ImagePipeline
 from .shell_pool import ConPTYShellPool, truncate_output
 
@@ -797,6 +797,146 @@ def _read_rich_document(
     return {"ok": False, "error": f"Unsupported rich document format: {ext}"}
 
 
+def _write_xlsx_range(
+    path: Path,
+    content: str,
+    sheet_spec: str | None = None,
+) -> dict[str, Any]:
+    try:
+        import openpyxl  # type: ignore[import-not-found]
+        from openpyxl.utils.cell import range_boundaries  # type: ignore[import-not-found]
+    except ImportError:
+        return {
+            "ok": False,
+            "error": "XLSX writing requires 'openpyxl' (not installed in gateway venv).",
+        }
+    try:
+        parsed = json.loads(content)
+    except Exception as exc:
+        return {"ok": False, "error": f"XLSX write requires JSON 2D array or {{sheet: [[...]]}} content: {exc}"}
+
+    resolved_key = str(path.resolve()) if path.exists() else str(path)
+    if path.exists() and path.is_file():
+        _push_undo(resolved_key, path.read_bytes())
+        wb = openpyxl.load_workbook(str(path))
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        wb = openpyxl.Workbook()
+
+    try:
+        sheets_written: list[str] = []
+        total_cells = 0
+        total_rows = 0
+
+        if isinstance(parsed, dict):
+            for s_name, grid in parsed.items():
+                if not isinstance(grid, list):
+                    return {"ok": False, "error": f"Sheet '{s_name}' value must be a 2D list."}
+                ws = wb[s_name] if s_name in wb.sheetnames else wb.create_sheet(title=str(s_name))
+                for r_off, row in enumerate(grid, 1):
+                    if not isinstance(row, list):
+                        row = [row]
+                    for c_off, val in enumerate(row, 1):
+                        ws.cell(row=r_off, column=c_off, value=val)
+                        total_cells += 1
+                    total_rows += 1
+                sheets_written.append(str(s_name))
+            range_used = None
+        elif isinstance(parsed, list):
+            selected_sheet: str | None = None
+            cell_range: str | None = None
+            if sheet_spec:
+                if "!" in sheet_spec:
+                    s_part, r_part = sheet_spec.split("!", 1)
+                    selected_sheet = s_part.strip().strip("'\"")
+                    cell_range = r_part.strip()
+                else:
+                    selected_sheet = sheet_spec.strip().strip("'\"")
+            if selected_sheet:
+                ws = wb[selected_sheet] if selected_sheet in wb.sheetnames else wb.create_sheet(title=selected_sheet)
+            else:
+                ws = wb.active
+                selected_sheet = ws.title
+
+            start_col, start_row = 1, 1
+            if cell_range:
+                try:
+                    min_c, min_r, _max_c, _max_r = range_boundaries(cell_range)
+                    start_col = int(min_c or 1)
+                    start_row = int(min_r or 1)
+                except Exception as exc:
+                    return {"ok": False, "error": f"Invalid cell range '{cell_range}': {exc}"}
+
+            for r_off, row in enumerate(parsed):
+                if not isinstance(row, list):
+                    row = [row]
+                for c_off, val in enumerate(row):
+                    ws.cell(row=start_row + r_off, column=start_col + c_off, value=val)
+                    total_cells += 1
+                total_rows += 1
+            sheets_written.append(selected_sheet)
+            range_used = cell_range
+        else:
+            return {"ok": False, "error": "XLSX write content must be a JSON 2D array or {sheet: [[...]]} object."}
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        data = buf.getvalue()
+        _atomic_write_bytes(path, data)
+        resolved_key = str(path.resolve())
+        _record_observed(resolved_key, _file_fingerprint(path, data))
+        out: dict[str, Any] = {
+            "ok": True,
+            "path": str(path),
+            "mode": "xlsx_write",
+            "sheets_written": sheets_written,
+            "rows_written": total_rows,
+            "cells_written": total_cells,
+            "bytes": len(data),
+        }
+        if range_used:
+            out["range"] = range_used
+        return out
+    finally:
+        wb.close()
+
+
+def _redistribute_batch_budget(results: list[dict[str, Any]], total_budget: int) -> None:
+    """Water-filling budget allocator for read_file(paths=[...]):
+    short files keep 100% of their text and donate unused budget to larger files."""
+    total_budget = max(1000, int(total_budget))
+    entries: list[tuple[int, str, str]] = []
+    for idx, item in enumerate(results):
+        if not isinstance(item, dict) or not item.get("ok"):
+            continue
+        for key in ("content", "tree", "outline"):
+            val = item.get(key)
+            if isinstance(val, str):
+                entries.append((idx, key, val))
+                break
+    if not entries:
+        return
+    total_len = sum(len(t) for _, _, t in entries)
+    if total_len <= total_budget:
+        return
+
+    # Sort ascending by text length so small files are satisfied first
+    entries_sorted = sorted(entries, key=lambda x: len(x[2]))
+    rem_budget = total_budget
+    rem_count = len(entries_sorted)
+    for idx, key, text in entries_sorted:
+        fair = max(500, rem_budget // max(1, rem_count))
+        if len(text) <= fair:
+            rem_budget = max(0, rem_budget - len(text))
+        else:
+            trimmed, was_trunc = truncate_output(text, fair)
+            results[idx][key] = trimmed
+            if was_trunc:
+                results[idx]["truncated"] = True
+            rem_budget = max(0, rem_budget - len(trimmed))
+        rem_count -= 1
+
+
 def _sync_syntax_verify(path: Path) -> dict[str, Any]:
     report: dict[str, Any] = {}
     ext = path.suffix.lower()
@@ -838,6 +978,26 @@ async def _run_quick_verify(path: Path) -> dict[str, Any]:
                         report["syntax"] = "node --check OK"
                     else:
                         report["syntax_error"] = (err or out).strip()
+                except Exception as exc:
+                    report["syntax_error"] = str(exc)
+        elif ext in (".ps1", ".psm1"):
+            pwsh = find_pwsh()
+            if pwsh:
+                try:
+                    escaped = str(path).replace("'", "''")
+                    ps_cmd = (
+                        f"$errs = $null; "
+                        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{escaped}', [ref]$null, [ref]$errs); "
+                        f"if ($errs -and $errs.Count -gt 0) {{ $errs | ForEach-Object {{ [Console]::Error.WriteLine($_.ToString()) }}; exit 1 }}"
+                    )
+                    rc, out, err = await _run_subprocess_async(
+                        [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                        timeout=5.0,
+                    )
+                    if rc == 0:
+                        report["syntax"] = "powershell AST OK"
+                    else:
+                        report["syntax_error"] = (err or out).strip()[:400]
                 except Exception as exc:
                     report["syntax_error"] = str(exc)
 
@@ -1099,7 +1259,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         and paginated rich document extraction (.pdf pages, .docx blocks, .xlsx rows or '#Sheet!A1:D50' ranges).
         For images (.png/.jpg/.webp), call read_image_fast instead."""
         if paths:
-            per_budget = max(1000, int(max_chars) // max(1, len(paths)))
+            capped_paths = paths[:20]
             results = list(
                 await asyncio.gather(
                     *(
@@ -1107,15 +1267,16 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                             item,
                             start_line=start_line,
                             max_lines=max_lines,
-                            max_chars=per_budget,
+                            max_chars=max_chars,
                             depth=depth,
                             project_context=project_context,
                             outline=outline,
                         )
-                        for item in paths[:20]
+                        for item in capped_paths
                     )
                 )
             )
+            _redistribute_batch_budget(results, max_chars)
             return {
                 "ok": True,
                 "mode": "batch",
@@ -1138,21 +1299,24 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
     @mcp.tool(annotations=LOCAL_WRITE_ANNOTATIONS)
     async def write_or_edit_file(
         path: str,
-        mode: Literal["edit", "write", "append", "undo"] = "edit",
+        mode: Literal["edit", "write", "append", "undo", "mkdir", "move"] = "edit",
         content: str | None = None,
         old_text: str | None = None,
         new_text: str | None = None,
         edits: list[dict[str, str]] | None = None,
+        destination: str | None = None,
         replace_all: bool = False,
         verify: bool = True,
         strict_cas: bool = False,
     ) -> dict[str, Any]:
-        """Create, append, undo (mode='undo'), or surgically edit a local file (supports single old_text/new_text
-        or atomic multi-edit list via edits=[{old_text, new_text}]). Uses atomic os.replace writes, preserves
-        original LF/CRLF & UTF-8 BOM, applies exact-first + indent-adaptive whitespace-tolerant fallback,
-        detects concurrent edits (CAS warning, or hard reject with strict_cas=True), keeps a bounded 20-step
-        undo buffer, and returns a compact 3-line unified diff plus zero-disk-footprint syntax verification."""
-        p = Path(path).expanduser()
+        """Create, append, undo (mode='undo'), mkdir (mode='mkdir'), move/rename (mode='move' with destination),
+        write .xlsx ranges ('file.xlsx#Sheet1!A1:C5' with JSON 2D array content), or surgically edit a local file
+        (single old_text/new_text or atomic multi-edit list via edits=[{old_text, new_text}]). Uses atomic os.replace
+        writes, preserves LF/CRLF & UTF-8 BOM, applies exact-first + indent-adaptive whitespace-tolerant fallback,
+        detects concurrent edits (CAS warning / strict_cas=True), keeps a bounded 20-step undo buffer, and returns
+        a compact 3-line unified diff plus zero-disk-footprint syntax verification (.py/.json/.toml/.yaml/.js/.ps1)."""
+        clean_path, xlsx_anchor = _parse_xlsx_anchor(path)
+        p = Path(clean_path).expanduser()
         if _is_blocked_secret_path(p):
             return {
                 "ok": False,
@@ -1162,6 +1326,33 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
 
         def _sync_write_or_edit() -> tuple[dict[str, Any], bool]:
             resolved_key = str(p.resolve()) if p.exists() else str(p)
+
+            if mode == "mkdir":
+                existed = p.exists()
+                p.mkdir(parents=True, exist_ok=True)
+                return {"ok": True, "path": str(p), "mode": "mkdir", "existed": existed}, False
+
+            if mode == "move":
+                dst_str = destination or new_text or content
+                if not dst_str:
+                    return {"ok": False, "error": "mode='move' requires destination (target path)."}, False
+                if not p.exists():
+                    return {"ok": False, "error": f"Source path not found for move: {p}"}, False
+                dst_path = Path(dst_str).expanduser()
+                if _is_blocked_secret_path(dst_path):
+                    return {
+                        "ok": False,
+                        "path": str(dst_path),
+                        "error": "Access denied: .secrets directory is protected by LZX security policy.",
+                    }
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(p), str(dst_path))
+                return {"ok": True, "mode": "move", "source": str(p), "destination": str(dst_path)}, False
+
+            if mode in ("write", "edit") and (xlsx_anchor is not None or p.suffix.lower() == ".xlsx"):
+                if content is None:
+                    return {"ok": False, "error": "XLSX write requires JSON 2D array or {sheet: [[...]]} in content."}, False
+                return _write_xlsx_range(p, content, sheet_spec=xlsx_anchor), False
 
             if mode == "undo":
                 prev_bytes, remaining = _pop_undo(resolved_key)

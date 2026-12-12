@@ -94,3 +94,9 @@
   - **测试体系与回归验收**：
     - 新增本地单元测试套件 `tests/test_v7_unit.py`（8/8 PASS，覆盖 `PermissionError` 重试、二进制嗅探、`.secrets` 防护、缩进容错、REPL 回显剥离、并发 `get_or_create`、`$LASTEXITCODE=$null`、Win64 RSS 采样）。
     - `scripts/e2e_verify.py` 新增 `5d` V7 专项回归与 `/healthz` V7 遥测断言，公网 `https://lzx-mcp-hk.duckdns.org` 全量 **22/22 PASS**；同步更新 `README.md` 与 `local-agent-workflow` 技能。
+- [x] **M10：V8 深度审计修复、原生表格/文件操作与可观测性全面升级（2026-12-12 全量单测 16/16 + 公网 E2E 23/23 PASS，详见 `docs/OPTIMIZATION_ROADMAP_V8.md`）**
+  - **ConPTY 双缓冲与句柄零泄漏**（`gateway/shell_pool.py`）：引入 `active_clean_text` + `active_raw_tail` 增量 ANSI 清洗（与 `active_polled_clean_offset` 统一坐标系，O(chunk) 复杂度）；新增 `_interrupted_event` 与 PowerShell `try/catch/finally` 包装实现并发 `interrupt=True` 零假超时即时退出；`close()` 改调 `proc.close(force=True)` 根治 ConPTY 回环 Socket 泄漏（`ResourceWarning` 清零）。
+  - **OAuth 全异步化与防伪造加固**（`gateway/oauth_provider.py`）：全部剩余 SQLite 读写迁移至 `asyncio.to_thread`；`_conn()` 改为 `@contextlib.contextmanager` 自动关闭连接消除 SQLite 句柄泄漏；`_client_ip()` 仅在直连本地回环代理时信任最右侧非回环 `X-Forwarded-For`。
+  - **核心工具能力补齐（严格维持 8 顶层工具）**（`gateway/core_tools.py`）：`read_file(paths=[...])` 新增注水法预算再分配；`write_or_edit_file` 新增 `mode="mkdir"`、`mode="move"`（`destination` 参数）及原生 `.xlsx` / `.xlsx#Sheet!A1:C5` 单元格区间写入（支持 `undo` 与原子写）；`_run_quick_verify()` 新增 `.ps1`/`.psm1` PowerShell 静态 AST 校验。
+  - **管线增强、双子系统预热与调用审计**（`gateway/server.py`、`scripts/status.ps1`）：`call_subtool` 新增 `{"sleep_ms": N}` 等待步、平衡括号 `$steps[i].re(pattern)` / `$prev.re(pattern)` 正则提取及逻辑错误拦截；启动并发预热 `codex-cua` + `codex-browser`（实测 `browser=553.3ms`）；`_GatewayActivityMiddleware` 精准统计 `ok: false` 逻辑错误、分工具耗时及 100 条脱敏调用环缓，`/healthz?detail=1` 暴露最近 50 条调用记录。
+  - **验证与技能同步**：新增 `tests/test_v8_unit.py`（全量单测 **16/16 PASS**，0 警告），`scripts/e2e_verify.py` 新增 `5e` V8 回归（公网 **23/23 PASS**，`39.49s`），同步更新 `README.md`、`AGENTS.md` 与 `local-agent-workflow` 技能。

@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from fastmcp.tools import ToolResult
+from mcp.types import TextContent
+
+from gateway.core_tools import (
+    _redistribute_batch_budget,
+    _run_quick_verify,
+    _write_xlsx_range,
+    _read_rich_document,
+)
+from gateway.oauth_provider import PersistentNonRotatingOAuthProvider
+from gateway.server import (
+    _GatewayActivityMiddleware,
+    _resolve_step_templates,
+    _result_is_logical_error,
+    _summarize_args,
+)
+from gateway.shell_pool import ConPTYShellPool, PersistentConPTYSession
+
+
+class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
+    def test_redistribute_batch_budget_water_filling(self) -> None:
+        results = [
+            {"ok": True, "path": "short.txt", "content": "A" * 200, "truncated": False},
+            {"ok": True, "path": "big.txt", "content": "B" * 3000, "truncated": False},
+        ]
+        _redistribute_batch_budget(results, total_budget=2000)
+        self.assertEqual(len(results[0]["content"]), 200)
+        self.assertFalse(results[0]["truncated"])
+        # Big file should receive ~1800 chars (not rigid 1000)
+        self.assertGreater(len(results[1]["content"]), 1500)
+        self.assertTrue(results[1]["truncated"])
+
+    def test_step_re_template_extraction(self) -> None:
+        outputs = [
+            {"text": "bridge v2.1.1 created tab_id=987654 on 2026-12-12", "json": None},
+        ]
+        resolved = _resolve_step_templates(
+            {"tab": "$prev.re(tab_id=(\\d+))", "label": "id=$steps[0].re('tab_id=(\\d+)')"},
+            outputs,
+        )
+        self.assertEqual(resolved["tab"], "987654")
+        self.assertEqual(resolved["label"], "id=987654")
+
+    async def test_activity_middleware_counts_logical_errors_and_masks_args(self) -> None:
+        counts: dict[str, int] = {}
+        err_counts: dict[str, int] = {}
+        latency: dict[str, dict[str, float]] = {}
+        err_total = [0]
+        recent: deque = deque(maxlen=100)
+        mw = _GatewayActivityMiddleware(lambda: None, counts, err_counts, latency, err_total, recent)
+
+        ctx = SimpleNamespace(
+            message=SimpleNamespace(
+                name="read_file",
+                arguments={"path": "foo.bin", "api_token": "super_secret_123"},
+            )
+        )
+
+        async def fake_next(_ctx):
+            return ToolResult(content=[TextContent(type="text", text=json.dumps({"ok": False, "error": "binary"}))])
+
+        await mw.on_call_tool(ctx, fake_next)
+        self.assertEqual(counts["read_file"], 1)
+        self.assertEqual(err_total[0], 1)
+        self.assertEqual(err_counts["read_file"], 1)
+        self.assertEqual(len(recent), 1)
+        self.assertFalse(recent[0]["ok"])
+        self.assertEqual(recent[0]["args"]["api_token"], "***")
+        self.assertTrue(_result_is_logical_error(ToolResult(content=[TextContent(type="text", text='{"ok": false}')])))
+
+    def test_oauth_client_ip_anti_spoof(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lzx_v8_oauth_") as td:
+            prov = PersistentNonRotatingOAuthProvider(
+                base_url="https://lzx-mcp-hk.duckdns.org",
+                db_path=Path(td) / "oauth.db",
+                admin_passcode="test_pass",
+            )
+            # Spoofed leftmost X-Forwarded-For behind trusted loopback proxy (Caddy appends real IP on right)
+            req_proxy = SimpleNamespace(
+                client=SimpleNamespace(host="127.0.0.1"),
+                headers={"x-forwarded-for": "1.2.3.4, 203.0.113.99"},
+            )
+            self.assertEqual(prov._client_ip(req_proxy), "203.0.113.99")
+
+            # Direct non-loopback peer must ignore X-Forwarded-For completely
+            req_direct = SimpleNamespace(
+                client=SimpleNamespace(host="198.51.100.7"),
+                headers={"x-forwarded-for": "1.2.3.4"},
+            )
+            self.assertEqual(prov._client_ip(req_direct), "198.51.100.7")
+
+    def test_xlsx_range_write_and_read_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lzx_v8_xlsx_") as td:
+            xp = Path(td) / "demo.xlsx"
+            res = _write_xlsx_range(
+                xp,
+                json.dumps([["Metric", "Value"], ["Latency", 42]]),
+                sheet_spec="Bench!B2:C3",
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["cells_written"], 4)
+            rd = _read_rich_document(xp, 4000, sheet_spec="Bench!B2:C3")
+            self.assertTrue(rd["ok"], rd)
+            self.assertIn("Latency | 42", rd["content"])
+
+    async def test_ps1_ast_quick_verify(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lzx_v8_ps1_") as td:
+            good = Path(td) / "good.ps1"
+            good.write_text("function Test-Ok { Write-Output 'hi' }\n", encoding="utf-8")
+            r_good = await _run_quick_verify(good)
+            self.assertEqual(r_good.get("syntax"), "powershell AST OK")
+
+            bad = Path(td) / "bad.ps1"
+            bad.write_text("function Test-Bad { if ($true { }\n", encoding="utf-8")
+            r_bad = await _run_quick_verify(bad)
+            self.assertIn("syntax_error", r_bad)
+
+    def test_shell_dual_buffer_clean_offset_trim(self) -> None:
+        class DummyProc:
+            def isalive(self) -> bool:
+                return True
+
+            def terminate(self, force: bool = True) -> None:
+                pass
+
+        sess = PersistentConPTYSession(name="trim_test", cwd=".", proc=DummyProc())  # type: ignore[arg-type]
+        sess.active_start_marker = "__START__"
+        sess.append_active_captured("\x1b[32mnoise\x1b[0m\n__START__\nhello ")
+        self.assertTrue(sess.active_start_found)
+        self.assertEqual(sess.get_active_after_start(), "hello ")
+        # Split ANSI sequence across two chunks
+        sess.append_active_captured("\x1b[31")
+        sess.append_active_captured("mworld\x1b[0m")
+        self.assertEqual(sess.get_active_after_start(), "hello world")
+
+    async def test_concurrent_interrupt_exits_immediately(self) -> None:
+        pool = ConPTYShellPool()
+        try:
+            async def run_long():
+                return await pool.run("Start-Sleep -Seconds 20", session="ut_v8_int", timeout_sec=15.0)
+
+            task = asyncio.create_task(run_long())
+            await asyncio.sleep(1.2)
+            r_int = await pool.run("", session="ut_v8_int", interrupt=True)
+            self.assertTrue(r_int["ok"])
+            res = await asyncio.wait_for(task, timeout=4.0)
+            self.assertFalse(res["ok"])
+            self.assertTrue(res.get("interrupted") is True)
+            self.assertFalse(res.get("timed_out", False))
+        finally:
+            await pool.run("", session="ut_v8_int", close=True)
+            pool.close_all()
+
+
+if __name__ == "__main__":
+    unittest.main()

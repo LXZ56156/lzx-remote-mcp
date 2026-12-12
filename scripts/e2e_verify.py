@@ -692,7 +692,59 @@ async def main() -> None:
             _shutil_v7.rmtree(v7_bin_dir, ignore_errors=True)
         print(f"[PASS] 5d. V7 regression: $LASTEXITCODE=$null ({dt_v7_null:.0f}ms), binary guard & .secrets guard OK")
 
-    # P3-1 / V5 P3-3 / V6 P1-2 / V7 P2-3: Verify enhanced /healthz fields
+        # V8 regression: mkdir/move, native .xlsx range write/read, .ps1 AST verify, sleep_ms + $prev.re(...) pipeline
+        v8_dir = Path(tempfile.mkdtemp(prefix="lzx_v8_e2e_"))
+        try:
+            sub_dir = v8_dir / "nested" / "sub"
+            r_mk = await client.call_tool("write_or_edit_file", {"path": str(sub_dir), "mode": "mkdir"})
+            d_mk = json.loads(r_mk.content[0].text)
+            assert d_mk["ok"] and sub_dir.is_dir(), f"V8 mkdir failed: {d_mk}"
+
+            ps1_src = sub_dir / "check.ps1"
+            r_ps1 = await client.call_tool(
+                "write_or_edit_file",
+                {"path": str(ps1_src), "mode": "write", "content": "function Test-V8 { Write-Output 'ok' }\n"},
+            )
+            d_ps1 = json.loads(r_ps1.content[0].text)
+            assert d_ps1["ok"] and d_ps1.get("verify", {}).get("syntax") == "powershell AST OK", f"V8 ps1 verify failed: {d_ps1}"
+
+            ps1_dst = v8_dir / "moved.ps1"
+            r_mv = await client.call_tool(
+                "write_or_edit_file",
+                {"path": str(ps1_src), "mode": "move", "destination": str(ps1_dst)},
+            )
+            d_mv = json.loads(r_mv.content[0].text)
+            assert d_mv["ok"] and ps1_dst.is_file() and not ps1_src.exists(), f"V8 move failed: {d_mv}"
+
+            xlsx_path = f"{v8_dir / 'sheet.xlsx'}#Metrics!A1:B2"
+            r_xw = await client.call_tool(
+                "write_or_edit_file",
+                {"path": xlsx_path, "mode": "write", "content": json.dumps([["Key", "Val"], ["V8", 200]])},
+            )
+            d_xw = json.loads(r_xw.content[0].text)
+            assert d_xw["ok"] and d_xw.get("cells_written") == 4, f"V8 xlsx write failed: {d_xw}"
+            r_xr = await client.call_tool("read_file", {"path": xlsx_path})
+            d_xr = json.loads(r_xr.content[0].text)
+            assert d_xr["ok"] and "V8 | 200" in d_xr.get("content", ""), f"V8 xlsx read failed: {d_xr}"
+
+            r_pipe_v8 = await client.call_tool(
+                "call_subtool",
+                {
+                    "steps": [
+                        {"tool_name": "desktop_list_windows", "arguments": {}},
+                        {"sleep_ms": 80},
+                        {"tool_name": "browser_codex_doctor", "arguments": {}},
+                    ]
+                },
+            )
+            d_pipe_v8 = json.loads(r_pipe_v8.content[0].text)
+            assert d_pipe_v8["ok"] and d_pipe_v8.get("steps_executed") == 3, f"V8 sleep_ms pipeline failed: {d_pipe_v8}"
+        finally:
+            import shutil as _shutil_v8
+            _shutil_v8.rmtree(v8_dir, ignore_errors=True)
+        print("[PASS] 5e. V8 regression: mkdir/move, .xlsx range write/read, .ps1 AST verify & sleep_ms pipeline OK")
+
+    # P3-1 / V5 P3-3 / V6 P1-2 / V7 P2-3 / V8: Verify enhanced /healthz & /healthz?detail=1 fields
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as hc:
         rh = await hc.get("/healthz")
         assert rh.status_code == 200
@@ -706,18 +758,27 @@ async def main() -> None:
             and "e2e_v7" not in hz["conpty"]["session_names"]
             and hz["cached_subtools"] >= 52
             and "cua_warmed" in hz
+            and "browser_warmed" in hz
             and "cua_last_active_sec" in hz
             and "uptime_sec" in hz
             and "process_rss_mb" in hz
             and hz.get("tool_calls_total", 0) > 0
+            and hz.get("tool_errors_total", 0) > 0
+            and "tool_error_counts" in hz
+            and "tool_latency_ms" in hz
             and "core_tools" in hz
             and hz["serena"]["session_ready"] is True
-        ), f"V7 /healthz incomplete: {hz}"
+        ), f"V8 /healthz incomplete: {hz}"
+        rh_det = await hc.get("/healthz?detail=1")
+        assert rh_det.status_code == 200
+        hz_det = rh_det.json()
+        assert isinstance(hz_det.get("recent_calls"), list) and len(hz_det["recent_calls"]) > 0, f"V8 /healthz?detail=1 missing recent_calls: {hz_det}"
         print(
-            f"[PASS] 6. V7 /healthz enhanced: uptime={hz['uptime_sec']}s, rss={hz['process_rss_mb']}MB, "
-            f"tool_calls={hz['tool_calls_total']}, cached_subtools={hz['cached_subtools']}, "
-            f"cua_warmed={hz['cua_warmed']} ({hz.get('cua_warmup_ms')}ms), "
-            f"conpty_active={hz['conpty']['active_sessions']}, serena_session_ready={hz['serena']['session_ready']}"
+            f"[PASS] 6. V8 /healthz & ?detail=1 enhanced: uptime={hz['uptime_sec']}s, rss={hz['process_rss_mb']}MB, "
+            f"tool_calls={hz['tool_calls_total']}, logical_errors={hz['tool_errors_total']}, "
+            f"cached_subtools={hz['cached_subtools']}, cua_warmed={hz['cua_warmed']} ({hz.get('cua_warmup_ms')}ms), "
+            f"browser_warmed={hz['browser_warmed']} ({hz.get('browser_warmup_ms')}ms), "
+            f"recent_calls={len(hz_det['recent_calls'])}, conpty_active={hz['conpty']['active_sessions']}"
         )
 
     # Clean up test session & revoke test tokens (with client_secret per RFC 7009)

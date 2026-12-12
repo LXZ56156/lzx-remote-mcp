@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import html
 import json
@@ -74,11 +75,16 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
         self._token_cache: dict[str, tuple[AccessToken, float]] = {}
         self._init_db()
 
-    def _conn(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _conn(self):
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._conn() as conn:
@@ -120,13 +126,17 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
             )
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM oauth_clients WHERE client_id = ?", (client_id,)
-            ).fetchone()
-        if not row:
+        def _query() -> str | None:
+            with self._conn() as conn:
+                row = conn.execute(
+                    "SELECT payload_json FROM oauth_clients WHERE client_id = ?", (client_id,)
+                ).fetchone()
+            return str(row["payload_json"]) if row else None
+
+        payload_json = await asyncio.to_thread(_query)
+        if not payload_json:
             return None
-        return OAuthClientInformationFull.model_validate_json(row["payload_json"])
+        return OAuthClientInformationFull.model_validate_json(payload_json)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         if not client_info.client_id:
@@ -136,11 +146,15 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
                 if not is_redirect_uri_allowed(str(uri)):
                     raise ValueError(f"Redirect URI not permitted by LZX gateway policy: {uri}")
         payload = client_info.model_dump_json()
-        with self._conn() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO oauth_clients (client_id, payload_json, created_at) VALUES (?, ?, ?)",
-                (client_info.client_id, payload, int(time.time())),
-            )
+
+        def _write() -> None:
+            with self._conn() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO oauth_clients (client_id, payload_json, created_at) VALUES (?, ?, ?)",
+                    (client_info.client_id, payload, int(time.time())),
+                )
+
+        await asyncio.to_thread(_write)
 
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
@@ -158,33 +172,42 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
             "redirect_uri_provided_explicitly": params.redirect_uri_provided_explicitly,
             "resource": params.resource,
         }
-        with self._conn() as conn:
-            conn.execute("DELETE FROM oauth_pending WHERE expires_at < ?", (time.time(),))
-            conn.execute(
-                "INSERT INTO oauth_pending (req_id, client_id, params_json, expires_at) VALUES (?, ?, ?, ?)",
-                (req_id, client.client_id, json.dumps(payload), time.time() + PENDING_CONSENT_TTL_SECONDS),
-            )
+
+        def _insert_pending() -> None:
+            with self._conn() as conn:
+                conn.execute("DELETE FROM oauth_pending WHERE expires_at < ?", (time.time(),))
+                conn.execute(
+                    "INSERT INTO oauth_pending (req_id, client_id, params_json, expires_at) VALUES (?, ?, ?, ?)",
+                    (req_id, client.client_id, json.dumps(payload), time.time() + PENDING_CONSENT_TTL_SECONDS),
+                )
+
+        await asyncio.to_thread(_insert_pending)
         return f"{str(self.base_url).rstrip('/')}/oauth/consent?{urlencode({'req': req_id})}"
 
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
     ) -> AuthorizationCode | None:
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT client_id, payload_json, expires_at FROM oauth_codes WHERE code = ?",
-                (authorization_code,),
-            ).fetchone()
-        if not row or row["client_id"] != client.client_id:
-            return None
-        if float(row["expires_at"]) < time.time():
+        def _query() -> tuple[str, str, float] | None:
             with self._conn() as conn:
-                conn.execute("DELETE FROM oauth_codes WHERE code = ?", (authorization_code,))
+                row = conn.execute(
+                    "SELECT client_id, payload_json, expires_at FROM oauth_codes WHERE code = ?",
+                    (authorization_code,),
+                ).fetchone()
+                if not row:
+                    return None
+                if float(row["expires_at"]) < time.time():
+                    conn.execute("DELETE FROM oauth_codes WHERE code = ?", (authorization_code,))
+                    return None
+                return str(row["client_id"]), str(row["payload_json"]), float(row["expires_at"])
+
+        rec = await asyncio.to_thread(_query)
+        if not rec or rec[0] != client.client_id:
             return None
-        data = json.loads(row["payload_json"])
+        data = json.loads(rec[1])
         return AuthorizationCode(
             code=authorization_code,
             scopes=data["scopes"],
-            expires_at=float(row["expires_at"]),
+            expires_at=rec[2],
             client_id=client.client_id,
             code_challenge=data["code_challenge"],
             redirect_uri=data["redirect_uri"],
@@ -195,30 +218,34 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
-        with self._conn() as conn:
-            deleted = conn.execute(
-                "DELETE FROM oauth_codes WHERE code = ? AND client_id = ?",
-                (authorization_code.code, client.client_id),
-            ).rowcount
-        if deleted == 0:
-            raise TokenError("invalid_grant", "Authorization code not found or already used.")
-
         scopes = authorization_code.scopes or ["mcp:tools"]
         now = int(time.time())
         access_value = f"lzx_at_{secrets.token_urlsafe(32)}"
         refresh_value = f"lzx_rt_{secrets.token_urlsafe(40)}"
 
-        with self._conn() as conn:
-            conn.execute("DELETE FROM oauth_access_tokens WHERE expires_at < ?", (now,))
-            conn.execute("DELETE FROM oauth_codes WHERE expires_at < ?", (time.time(),))
-            conn.execute(
-                "INSERT INTO oauth_access_tokens (token, client_id, scopes_json, expires_at, resource) VALUES (?, ?, ?, ?, ?)",
-                (access_value, client.client_id, json.dumps(scopes), now + ACCESS_TOKEN_TTL_SECONDS, authorization_code.resource),
-            )
-            conn.execute(
-                "INSERT INTO oauth_refresh_tokens (token, client_id, scopes_json, expires_at) VALUES (?, ?, ?, ?)",
-                (refresh_value, client.client_id, json.dumps(scopes), now + REFRESH_TOKEN_TTL_SECONDS),
-            )
+        def _exchange() -> int:
+            with self._conn() as conn:
+                deleted = conn.execute(
+                    "DELETE FROM oauth_codes WHERE code = ? AND client_id = ?",
+                    (authorization_code.code, client.client_id),
+                ).rowcount
+                if deleted == 0:
+                    return 0
+                conn.execute("DELETE FROM oauth_access_tokens WHERE expires_at < ?", (now,))
+                conn.execute("DELETE FROM oauth_codes WHERE expires_at < ?", (time.time(),))
+                conn.execute(
+                    "INSERT INTO oauth_access_tokens (token, client_id, scopes_json, expires_at, resource) VALUES (?, ?, ?, ?, ?)",
+                    (access_value, client.client_id, json.dumps(scopes), now + ACCESS_TOKEN_TTL_SECONDS, authorization_code.resource),
+                )
+                conn.execute(
+                    "INSERT INTO oauth_refresh_tokens (token, client_id, scopes_json, expires_at) VALUES (?, ?, ?, ?)",
+                    (refresh_value, client.client_id, json.dumps(scopes), now + REFRESH_TOKEN_TTL_SECONDS),
+                )
+                return deleted
+
+        deleted = await asyncio.to_thread(_exchange)
+        if deleted == 0:
+            raise TokenError("invalid_grant", "Authorization code not found or already used.")
 
         return OAuthToken(
             access_token=access_value,
@@ -231,20 +258,26 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
     async def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
     ) -> RefreshToken | None:
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT client_id, scopes_json, expires_at FROM oauth_refresh_tokens WHERE token = ?",
-                (refresh_token,),
-            ).fetchone()
-        if not row or row["client_id"] != client.client_id:
+        def _query() -> tuple[str, str, int] | None:
+            with self._conn() as conn:
+                row = conn.execute(
+                    "SELECT client_id, scopes_json, expires_at FROM oauth_refresh_tokens WHERE token = ?",
+                    (refresh_token,),
+                ).fetchone()
+            if not row:
+                return None
+            return str(row["client_id"]), str(row["scopes_json"]), int(row["expires_at"])
+
+        rec = await asyncio.to_thread(_query)
+        if not rec or rec[0] != client.client_id:
             return None
-        if int(row["expires_at"]) < int(time.time()):
+        if rec[2] < int(time.time()):
             return None
         return RefreshToken(
             token=refresh_token,
-            client_id=row["client_id"],
-            scopes=json.loads(row["scopes_json"]),
-            expires_at=int(row["expires_at"]),
+            client_id=rec[0],
+            scopes=json.loads(rec[1]),
+            expires_at=rec[2],
         )
 
     async def exchange_refresh_token(
@@ -326,10 +359,19 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
         return routes
 
     def _client_ip(self, request: Request) -> str:
-        xff = request.headers.get("x-forwarded-for", "")
-        if xff:
-            return xff.split(",")[0].strip()
-        return request.client.host if request.client else "unknown"
+        peer = request.client.host if request.client else "unknown"
+        if peer in ("127.0.0.1", "::1", "localhost"):
+            xff = request.headers.get("x-forwarded-for", "")
+            if xff:
+                # Reverse proxy (Caddy over local SSH tunnel) appends true client IP to the right;
+                # never trust the spoofable leftmost client-supplied entry.
+                hops = [h.strip() for h in xff.split(",") if h.strip()]
+                for hop in reversed(hops):
+                    if hop not in ("127.0.0.1", "::1", "localhost"):
+                        return hop
+                if hops:
+                    return hops[-1]
+        return peer
 
     def _is_rate_limited(self, ip: str, now: float) -> bool:
         window = 600.0
@@ -347,7 +389,7 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
     async def _handle_consent(self, request: Request) -> HTMLResponse | RedirectResponse:
         if request.method == "GET":
             req_id = request.query_params.get("req", "")
-            pending = self._load_pending(req_id)
+            pending = await asyncio.to_thread(self._load_pending, req_id)
             if not pending:
                 return HTMLResponse("<h3>Authorization request expired or invalid.</h3>", status_code=400)
             return HTMLResponse(self._render_consent_html(req_id, pending, error=""))
@@ -364,14 +406,17 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
         req_id = str(form.get("req", ""))
         passcode = str(form.get("passcode", "")).strip()
         action = str(form.get("action", "approve"))
-        pending = self._load_pending(req_id)
+        pending = await asyncio.to_thread(self._load_pending, req_id)
         if not pending:
             return HTMLResponse("<h3>Authorization request expired or invalid.</h3>", status_code=400)
 
         params = json.loads(pending["params_json"])
         if action == "deny":
-            with self._conn() as conn:
-                conn.execute("DELETE FROM oauth_pending WHERE req_id = ?", (req_id,))
+            def _del_pending() -> None:
+                with self._conn() as conn:
+                    conn.execute("DELETE FROM oauth_pending WHERE req_id = ?", (req_id,))
+
+            await asyncio.to_thread(_del_pending)
             err_uri = construct_redirect_uri(
                 params["redirect_uri"], error="access_denied", state=params.get("state")
             )
@@ -392,12 +437,16 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
         self._failed_consent_attempts.pop(ip, None)
 
         code = f"lzx_ac_{secrets.token_urlsafe(32)}"
-        with self._conn() as conn:
-            conn.execute("DELETE FROM oauth_pending WHERE req_id = ?", (req_id,))
-            conn.execute(
-                "INSERT INTO oauth_codes (code, client_id, payload_json, expires_at) VALUES (?, ?, ?, ?)",
-                (code, pending["client_id"], pending["params_json"], time.time() + AUTH_CODE_TTL_SECONDS),
-            )
+
+        def _issue_code() -> None:
+            with self._conn() as conn:
+                conn.execute("DELETE FROM oauth_pending WHERE req_id = ?", (req_id,))
+                conn.execute(
+                    "INSERT INTO oauth_codes (code, client_id, payload_json, expires_at) VALUES (?, ?, ?, ?)",
+                    (code, pending["client_id"], pending["params_json"], time.time() + AUTH_CODE_TTL_SECONDS),
+                )
+
+        await asyncio.to_thread(_issue_code)
         redirect_url = construct_redirect_uri(
             params["redirect_uri"], code=code, state=params.get("state")
         )
