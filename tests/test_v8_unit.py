@@ -694,6 +694,269 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             await pipe.aclose()
             pool.close_all()
 
+    async def test_loop1_five_audit_fixes(self) -> None:
+        import openpyxl
+        from fastmcp import FastMCP
+        from gateway.core_tools import _apply_edit_waterfall, register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.shell_pool import ConPTYShellPool
+
+        # 1. Single-line mid-indentation exact match falls through to whitespace_tolerant + reindent
+        src_py = 'def hello(name: str) -> str:\n    return f"hi {name}"\n'
+        updated, cnt, strat, err = _apply_edit_waterfall(
+            src_py,
+            '  return f"hi {name}"',
+            'return f"hello {name}"',
+        )
+        self.assertIsNone(err)
+        self.assertEqual(cnt, 1)
+        self.assertEqual(strat, "whitespace_tolerant")
+        self.assertIn('    return f"hello {name}"', updated or "")
+
+        pool = ConPTYShellPool()
+        pipe = ImagePipeline(public_base_url="https://example.test", upload_token="tok")
+        mcp = FastMCP(name="ut-loop1-fixes")
+        register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+        try:
+            with tempfile.TemporaryDirectory(prefix="lzx_ut_loop1_") as td:
+                root = Path(td)
+                xlsx_p = root / "book.xlsx"
+                wb = openpyxl.Workbook()
+                ws = wb.active
+                ws.title = "Data"
+                ws.append(["A", "B"])
+                ws.append([1, 2])
+                wb.save(str(xlsx_p))
+                wb.close()
+
+                # 2. read_file on .xlsx registers CAS fingerprint -> external edit triggers strict_cas
+                r_rd = await mcp.call_tool("read_file", {"path": f"{xlsx_p}#Data!A1:B2"})
+                self.assertTrue(json.loads(r_rd.content[0].text)["ok"])
+                wb2 = openpyxl.load_workbook(str(xlsx_p))
+                wb2["Data"]["B2"] = 99
+                wb2.save(str(xlsx_p))
+                wb2.close()
+                r_cas = await mcp.call_tool(
+                    "write_or_edit_file",
+                    {
+                        "path": f"{xlsx_p}#Data!A1:B2",
+                        "mode": "write",
+                        "content": json.dumps([["A", "B"], [1, 3]]),
+                        "strict_cas": True,
+                    },
+                )
+                d_cas = json.loads(r_cas.content[0].text)
+                self.assertFalse(d_cas["ok"], d_cas)
+                self.assertTrue(d_cas.get("cas_conflict"), d_cas)
+
+                # 3. Explicit range A1:B2 rejects oversized 3x3 matrix instead of silent overwrite
+                r_oob = await mcp.call_tool(
+                    "write_or_edit_file",
+                    {
+                        "path": f"{xlsx_p}#Data!A1:B2",
+                        "mode": "write",
+                        "content": json.dumps([[1, 2, 3], [4, 5, 6], [7, 8, 9]]),
+                    },
+                )
+                d_oob = json.loads(r_oob.content[0].text)
+                self.assertFalse(d_oob["ok"], d_oob)
+                self.assertIn("exceeding explicit range", d_oob.get("error", ""))
+
+                # Single-cell anchor A1 allows arbitrary matrix growth
+                r_anchor = await mcp.call_tool(
+                    "write_or_edit_file",
+                    {
+                        "path": f"{xlsx_p}#Data!A1",
+                        "mode": "write",
+                        "content": json.dumps([[1, 2, 3], [4, 5, 6]]),
+                    },
+                )
+                self.assertTrue(json.loads(r_anchor.content[0].text)["ok"])
+
+            # 4. raw_stdin interrupted drains trailing output & strips internal sentinel
+            import re as _re
+            sess_ri = await pool.get_or_create("ut_raw_int_drain")
+            sess_ri.active_token = "rawint"
+            sess_ri.active_start_marker = "__LZX_START_rawint__"
+            sess_ri.active_end_re = _re.compile(r"__LZX_END_rawint__:(-?\d*):(\d+):(.*?):__LZX_EOL_rawint__", _re.DOTALL)
+
+            async def _fake_interrupt() -> None:
+                await asyncio.sleep(0.05)
+                sess_ri._chunks.put("partial_ok\n__LZX_END_rawint__:1:10:C:\\Temp:__LZX_EOL_rawint__\n")
+                sess_ri._interrupted_event.set()
+
+            t_ri = asyncio.create_task(_fake_interrupt())
+            try:
+                r_ri = await pool.run("x", session="ut_raw_int_drain", raw_stdin=True, timeout_sec=2.0)
+            finally:
+                await t_ri
+            self.assertFalse(r_ri["ok"], r_ri)
+            self.assertTrue(r_ri.get("interrupted"))
+            self.assertNotIn("__LZX_END_rawint__", r_ri.get("output", ""))
+            self.assertIsNone(sess_ri.active_token)
+        finally:
+            await pipe.aclose()
+            pool.close_all()
+
+    async def test_loop2_four_audit_fixes(self) -> None:
+        from PIL import Image
+        from fastmcp import FastMCP
+        from gateway.core_tools import _apply_crop, register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.shell_pool import ConPTYShellPool
+
+        # 1. _apply_crop rejects boolean coordinates
+        im = Image.new("RGB", (100, 100), color="white")
+        cropped, crop_err = _apply_crop(im, [True, 0, 50, 50])
+        self.assertIsNone(cropped)
+        self.assertIn("not booleans", crop_err or "")
+
+        pool = ConPTYShellPool()
+        pipe = ImagePipeline(public_base_url="https://example.test", upload_token="tok")
+        mcp = FastMCP(name="ut-loop2-fixes")
+        register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+        try:
+            with tempfile.TemporaryDirectory(prefix="lzx_ut_loop2_") as td:
+                root = Path(td)
+                # 2. Empty dict rejected for XLSX write
+                r_empty = await mcp.call_tool(
+                    "write_or_edit_file",
+                    {"path": str(root / "empty.xlsx"), "mode": "write", "content": "{}"},
+                )
+                d_empty = json.loads(r_empty.content[0].text)
+                self.assertFalse(d_empty["ok"], d_empty)
+                self.assertIn("at least one sheet", d_empty.get("error", ""))
+
+                # 3. mode='move' on a directory migrates child files' CAS & undo history
+                src_dir = root / "dir_a"
+                src_dir.mkdir()
+                child_f = src_dir / "note.txt"
+                child_f.write_text("v1\n", encoding="utf-8")
+                await mcp.call_tool(
+                    "write_or_edit_file",
+                    {"path": str(child_f), "mode": "edit", "old_text": "v1", "new_text": "v2"},
+                )
+                dst_dir = root / "dir_b"
+                r_mv = await mcp.call_tool(
+                    "write_or_edit_file",
+                    {"path": str(src_dir), "mode": "move", "destination": str(dst_dir)},
+                )
+                self.assertTrue(json.loads(r_mv.content[0].text)["ok"])
+                moved_child = dst_dir / "note.txt"
+                r_undo = await mcp.call_tool("write_or_edit_file", {"path": str(moved_child), "mode": "undo"})
+                d_undo = json.loads(r_undo.content[0].text)
+                self.assertTrue(d_undo["ok"], d_undo)
+                self.assertEqual(moved_child.read_text(encoding="utf-8"), "v1\n")
+        finally:
+            await pipe.aclose()
+            pool.close_all()
+
+    async def test_loop3_four_audit_fixes(self) -> None:
+        from unittest.mock import patch
+        from fastmcp import FastMCP
+        from fastmcp.tools import ToolResult
+        from mcp.types import ImageContent, TextContent
+        from gateway.core_tools import register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.server import _result_is_logical_error
+        from gateway.shell_pool import ConPTYShellPool
+
+        # 1. _result_is_logical_error detects ok=false even after ImageOptimizationMiddleware reorders blocks
+        img_first = ToolResult(
+            content=[
+                ImageContent(type="image", data="AAAA", mimeType="image/webp"),
+                TextContent(type="text", text='{"ok": false, "mode": "pipeline", "steps_succeeded": 1}'),
+            ],
+            is_error=False,
+        )
+        self.assertTrue(_result_is_logical_error(img_first))
+
+        pool = ConPTYShellPool()
+        pipe = ImagePipeline(public_base_url="https://example.test", upload_token="tok")
+        mcp = FastMCP(name="ut-loop3-fixes")
+        register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+        try:
+            with tempfile.TemporaryDirectory(prefix="lzx_ut_loop3_") as td:
+                root = Path(td)
+                # 2 & 3. Python fallback search supports UTF-16 BOM & exact max_results without false truncated=True
+                f1 = root / "u16.txt"
+                f1.write_bytes(b"\xff\xfe" + "alpha_token\nbeta_line\n".encode("utf-16-le"))
+                f2 = root / "u8.txt"
+                f2.write_text("alpha_token\n", encoding="utf-8")
+
+                with patch("gateway.core_tools.shutil.which", return_value=None):
+                    r_c = await mcp.call_tool(
+                        "search_files",
+                        {"root": str(root), "pattern": "alpha_token", "mode": "content", "max_results": 2},
+                    )
+                    d_c = json.loads(r_c.content[0].text)
+                    self.assertTrue(d_c["ok"], d_c)
+                    self.assertEqual(d_c["engine"], "python")
+                    self.assertEqual(d_c["count"], 2)
+                    self.assertFalse(d_c["truncated"], d_c)
+
+                    r_f = await mcp.call_tool(
+                        "search_files",
+                        {"root": str(root), "pattern": "", "mode": "files", "max_results": 2},
+                    )
+                    d_f = json.loads(r_f.content[0].text)
+                    self.assertTrue(d_f["ok"], d_f)
+                    self.assertEqual(d_f["count"], 2)
+                    self.assertFalse(d_f["truncated"], d_f)
+
+                # 4. shell_run with a file path as cwd does not crash ConPTY spawn, fails cleanly via Set-Location
+                r_sh = await pool.run("Write-Output NOPE", session="ut_file_cwd", cwd=str(f2), timeout_sec=5.0)
+                self.assertFalse(r_sh["ok"], r_sh)
+                self.assertNotIn("NOPE", r_sh.get("output", ""))
+        finally:
+            await pipe.aclose()
+            pool.close_all()
+
+    def test_loop4_logical_error_after_image_merge(self) -> None:
+        from fastmcp.tools import ToolResult
+        from mcp.types import ImageContent, TextContent
+        from gateway.server import _result_is_logical_error
+
+        # ImageOptimizationMiddleware merges JSON TextContent with trailing [Image WebP ...] summary
+        merged = ToolResult(
+            content=[
+                ImageContent(type="image", data="AAAA", mimeType="image/webp"),
+                TextContent(
+                    type="text",
+                    text=(
+                        '{"ok": false, "mode": "pipeline", "steps_succeeded": 5}\n'
+                        "[Image WebP 1280x720 | 100.0KB -> 25.0KB | encode 12.0ms]\n"
+                        "Image URL (10m TTL): https://example.test/i/abc.webp"
+                    ),
+                ),
+            ],
+            is_error=False,
+        )
+        self.assertTrue(_result_is_logical_error(merged))
+
+        # Non-JSON text block followed by JSON error block must not be skipped
+        multi_text = ToolResult(
+            content=[
+                TextContent(type="text", text="[Image WebP 1280x720]"),
+                TextContent(type="text", text='{"ok": false, "error": "boom"}'),
+            ],
+            is_error=False,
+        )
+        self.assertTrue(_result_is_logical_error(multi_text))
+
+        # Healthy merged result must still return False
+        merged_ok = ToolResult(
+            content=[
+                ImageContent(type="image", data="AAAA", mimeType="image/webp"),
+                TextContent(
+                    type="text",
+                    text='{"ok": true, "mode": "pipeline"}\n[Image WebP 1280x720]',
+                ),
+            ],
+            is_error=False,
+        )
+        self.assertFalse(_result_is_logical_error(merged_ok))
+
 
 if __name__ == "__main__":
     unittest.main()

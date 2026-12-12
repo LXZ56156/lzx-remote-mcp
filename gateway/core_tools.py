@@ -418,8 +418,17 @@ def _apply_edit_waterfall(
 
     cnt = normalized_text.count(src)
     if cnt == 1 or (cnt > 1 and replace_all):
-        updated = normalized_text.replace(src, dst) if replace_all else normalized_text.replace(src, dst, 1)
-        return updated, (cnt if replace_all else 1), "exact", None
+        # Guard: if caller passed leading whitespace (e.g. '  return x') and exact match lands
+        # mid-indentation (preceded by another space/tab instead of line start), fall through to
+        # line-level whitespace_tolerant + _reindent_replacement so indentation isn't silently corrupted.
+        mid_indent_hit = False
+        if cnt == 1 and not replace_all and src[0] in (" ", "\t"):
+            pos = normalized_text.find(src)
+            if pos > 0 and normalized_text[pos - 1] in (" ", "\t"):
+                mid_indent_hit = True
+        if not mid_indent_hit:
+            updated = normalized_text.replace(src, dst) if replace_all else normalized_text.replace(src, dst, 1)
+            return updated, (cnt if replace_all else 1), "exact", None
     if cnt > 1:
         return None, 0, "ambiguous", {"error": f"old_text matched {cnt} times; provide more context or set replace_all=True."}
 
@@ -925,6 +934,10 @@ def _read_rich_document(
                 res_xlsx["selected_sheet"] = selected_sheet
             if cell_range:
                 res_xlsx["range"] = cell_range
+            try:
+                _record_observed(str(path.resolve(strict=False)), _file_fingerprint(path))
+            except Exception:
+                pass
             return res_xlsx
         finally:
             wb.close()
@@ -953,7 +966,11 @@ def _write_xlsx_range(
     selected_sheet: str | None = None
     cell_range: str | None = None
     start_col, start_row = 1, 1
+    max_col_bound: int | None = None
+    max_row_bound: int | None = None
     if isinstance(parsed, dict):
+        if not parsed:
+            return {"ok": False, "error": "XLSX write object must contain at least one sheet."}
         for s_name, grid in parsed.items():
             if not isinstance(grid, list):
                 return {"ok": False, "error": f"Sheet '{s_name}' value must be a 2D list."}
@@ -970,8 +987,30 @@ def _write_xlsx_range(
                 min_c, min_r, _max_c, _max_r = range_boundaries(cell_range)
                 start_col = int(min_c or 1)
                 start_row = int(min_r or 1)
+                if ":" in cell_range:
+                    max_col_bound = int(_max_c) if _max_c is not None else None
+                    max_row_bound = int(_max_r) if _max_r is not None else None
             except Exception as exc:
                 return {"ok": False, "error": f"Invalid cell range '{cell_range}': {exc}"}
+            if max_row_bound is not None and len(parsed) > (max_row_bound - start_row + 1):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Data has {len(parsed)} rows, exceeding explicit range '{cell_range}' "
+                        f"capacity ({max_row_bound - start_row + 1} rows)."
+                    ),
+                }
+            if max_col_bound is not None:
+                allowed_cols = max_col_bound - start_col + 1
+                max_data_cols = max((len(r) if isinstance(r, list) else 1 for r in parsed), default=0)
+                if max_data_cols > allowed_cols:
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"Data has {max_data_cols} columns, exceeding explicit range '{cell_range}' "
+                            f"capacity ({allowed_cols} columns)."
+                        ),
+                    }
     else:
         return {"ok": False, "error": "XLSX write content must be a JSON 2D array or {sheet: [[...]]} object."}
 
@@ -1178,6 +1217,8 @@ def _apply_crop(img: Image.Image, crop: list[int] | None) -> tuple[Image.Image |
         return img, None
     if not isinstance(crop, list) or len(crop) != 4:
         return None, "crop must be a 4-integer list [x, y, w, h]."
+    if any(isinstance(v, bool) for v in crop):
+        return None, "crop values must be integers [x, y, w, h], not booleans."
     try:
         x, y, w, h = (int(v) for v in crop)
     except (TypeError, ValueError):
@@ -1579,6 +1620,19 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                     else:
                         _OBSERVED_FILES.pop(dst_key, None)
                     _migrate_undo_key_locked(resolved_key, dst_key)
+                    if actual_dst.is_dir():
+                        src_prefix = resolved_key.rstrip("\\/") + os.sep
+                        dst_prefix = dst_key.rstrip("\\/") + os.sep
+                        obs_children = [k for k in list(_OBSERVED_FILES.keys()) if k.startswith(src_prefix)]
+                        for child_src in obs_children:
+                            child_dst = dst_prefix + child_src[len(src_prefix):]
+                            val_obs = _OBSERVED_FILES.pop(child_src, None)
+                            if val_obs is not None:
+                                _OBSERVED_FILES[child_dst] = val_obs
+                        undo_children = [k for k in list(_UNDO_HISTORY.keys()) if k.startswith(src_prefix)]
+                        for child_src in undo_children:
+                            child_dst = dst_prefix + child_src[len(src_prefix):]
+                            _migrate_undo_key_locked(child_src, child_dst)
                 return {"ok": True, "mode": "move", "source": str(p), "destination": str(actual_dst)}, False
 
             if mode == "undo":
@@ -1984,33 +2038,37 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                         continue
                     if mode == "files":
                         if not pattern or rx.search(fname) or rx.search(rel_posix):
-                            matches.append(str(fpath))
                             if len(matches) >= max_results:
                                 return {"ok": True, "engine": "python", "count": len(matches), "truncated": True, "matches": matches}
+                            matches.append(str(fpath))
                     else:
                         try:
                             if fpath.stat().st_size > 2 * 1024 * 1024:
                                 continue
-                            file_lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                            file_lines = _read_text_auto_encoding(fpath, errors="ignore").splitlines()
                             if context_lines == 0:
                                 for lineno, line in enumerate(file_lines, 1):
                                     if rx.search(line):
-                                        matches.append(f"{fpath}:{lineno}:{line[:200]}")
-                                        hit_count += 1
                                         if hit_count >= max_results:
                                             return {"ok": True, "engine": "python", "count": len(matches), "truncated": True, "matches": matches}
+                                        matches.append(f"{fpath}:{lineno}:{line[:200]}")
+                                        hit_count += 1
                             else:
                                 matched_indices = [i for i, ln in enumerate(file_lines) if rx.search(ln)]
                                 if not matched_indices:
                                     continue
+                                if hit_count >= max_results:
+                                    return {"ok": True, "engine": "python", "count": hit_count, "line_count": len(matches), "truncated": True, "matches": matches}
                                 matched_set = set(matched_indices)
                                 emit_indices: set[int] = set()
+                                truncated_here = False
                                 for idx in matched_indices:
+                                    if hit_count >= max_results:
+                                        truncated_here = True
+                                        break
                                     hit_count += 1
                                     for j in range(max(0, idx - context_lines), min(len(file_lines), idx + context_lines + 1)):
                                         emit_indices.add(j)
-                                    if hit_count >= max_results:
-                                        break
                                 prev_i = -1
                                 for idx in sorted(emit_indices):
                                     if prev_i != -1 and idx > prev_i + 1:
@@ -2018,10 +2076,12 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                                     sep = ":" if idx in matched_set else "-"
                                     matches.append(f"{fpath}{sep}{idx + 1}{sep}{file_lines[idx][:200]}")
                                     prev_i = idx
-                                if hit_count >= max_results:
-                                    return {"ok": True, "engine": "python", "count": len(matches), "truncated": True, "matches": matches}
+                                if truncated_here:
+                                    return {"ok": True, "engine": "python", "count": hit_count, "line_count": len(matches), "truncated": True, "matches": matches}
                         except Exception:
                             continue
+            if mode == "content" and context_lines > 0:
+                return {"ok": True, "engine": "python", "count": hit_count, "line_count": len(matches), "truncated": False, "matches": matches}
             return {"ok": True, "engine": "python", "count": len(matches), "truncated": False, "matches": matches}
 
         return await asyncio.to_thread(_sync_python_search)

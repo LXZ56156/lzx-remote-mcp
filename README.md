@@ -72,4 +72,4 @@ D:\projects\lzx-remote-mcp\
 - **复制 OAuth 授权口令（不回显）**：运行 `.\scripts\status.cmd -CopyPasscode`（或 `.\scripts\status.ps1 -CopyPasscode`）。
 - **Gemini 网页端接入**：打开 `https://gemini.google.com` → **Settings → Connected Apps → Custom apps**，填入 `https://lzx-mcp-hk.duckdns.org/mcp`，在授权确认页粘贴口令批准即可。
 - **公网全链路自检**：运行 `.\gateway\.venv\Scripts\python.exe .\scripts\e2e_verify.py`（24/24 项）。
-- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（38/38 项，0 警告，零污染 `logs/gateway.log`）。
+- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（42/42 项，0 警告，零污染 `logs/gateway.log`）。

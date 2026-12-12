@@ -341,12 +341,15 @@ def _result_is_logical_error(result: Any) -> bool:
     if isinstance(sc, dict) and sc.get("ok") is False:
         return True
     blocks = getattr(result, "content", None) or []
-    if blocks:
-        first = blocks[0]
-        if getattr(first, "type", "") == "text":
-            txt = (getattr(first, "text", "") or "").lstrip()
-            if txt.startswith("{") and ('"ok":false' in txt[:160] or '"ok": false' in txt[:160]):
-                parsed = _try_parse_json(txt)
+    decoder = json.JSONDecoder()
+    for blk in blocks:
+        if getattr(blk, "type", "") == "text":
+            txt = (getattr(blk, "text", "") or "").lstrip()
+            if txt.startswith("{") and ('"ok":false' in txt[:256] or '"ok": false' in txt[:256]):
+                try:
+                    parsed, _ = decoder.raw_decode(txt)
+                except Exception:
+                    parsed = None
                 if isinstance(parsed, dict) and parsed.get("ok") is False:
                     return True
     return False
@@ -906,7 +909,8 @@ def build_gateway() -> FastMCP:
                         else:
                             extra_blocks.append(blk)
                     combined_full = "\n".join(texts)
-                    parsed_json = _try_parse_json(combined_full)
+                    text_parsed_json = _try_parse_json(combined_full)
+                    parsed_json = text_parsed_json
                     if parsed_json is None and getattr(s_res, "structured_content", None) is not None:
                         parsed_json = s_res.structured_content
                     if not s_is_err and isinstance(parsed_json, dict) and parsed_json.get("ok") is False:
@@ -923,7 +927,7 @@ def build_gateway() -> FastMCP:
                         "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
                         "output": combined,
                     }
-                    if isinstance(parsed_json, dict) and parsed_json and _try_parse_json(combined_full) is None:
+                    if isinstance(parsed_json, dict) and parsed_json and text_parsed_json is None:
                         step_summary["json_keys"] = list(parsed_json.keys())[:12]
                     step_summaries.append(step_summary)
                     if ctx is not None:

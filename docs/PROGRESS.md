@@ -163,3 +163,10 @@
     - `gateway/server.py`：`call_subtool(steps=...)` 循环入口增加 `isinstance(step, dict)` 防御校验，非对象元素返回结构化步骤错误而非未捕获 `AttributeError`。
     - `gateway/shell_pool.py`：`command=""` 轮询分支响应并发 `interrupt=True` 时与主循环对齐，等待 0.20s 排空尾段缓冲、剥离内部哨兵并同步 `cwd`。
     - `tests/test_v8_unit.py`：新增 `test_audit_three_edge_fixes` 回归覆盖上述 3 项（**38/38 PASS**）。
+
+  - **5 轮连续深度测试与审计闭环（14 项修复，42/42 单测 + 24/24 E2E + 重启真机复验 PASS）**：
+    - **第 1 轮（5 项）**：`gateway/core_tools.py` 修复 `_apply_edit_waterfall` 单行前导空白命中缩进中间位导致缩进破坏（回落 `whitespace_tolerant` + `_reindent_replacement`）、`_read_rich_document` 读取 `.xlsx` 时注册 `_record_observed` 打通 `strict_cas=True` 写前冲突检测、`_write_xlsx_range` 对显式 `:` 区域（如 `A1:B2`）强制校验行列上限防静默越界覆写；`gateway/shell_pool.py` 在 `raw_stdin=True` 并发 `interrupt=True` 分支补齐 0.20s 排空、哨兵剥离与 `cwd` 同步；`gateway/server.py` 缓存管线步骤 `text_parsed_json` 消除重复 JSON 解析（`test_loop1_five_audit_fixes`）。
+    - **第 2 轮（4 项）**：`gateway/core_tools.py` 修复 `_apply_crop` 拒绝布尔坐标、`_write_xlsx_range` 拒绝空 `{}` 字典、`write_or_edit_file(mode="move")` 移动目录时递归迁移子文件 `_OBSERVED_FILES` 与 `_UNDO_HISTORY`；`gateway/shell_pool.py` 主循环 `interrupt=True` 分支补齐 `cwd` 同步与 `_strip_internal_sentinels`（`test_loop2_four_audit_fixes`）。
+    - **第 3 轮（4 项）**：`gateway/core_tools.py` 修复 `search_files` Python 回退路径支持 UTF-16 LE/BE BOM（改用 `_read_text_auto_encoding`）、消除命中数恰等于 `max_results` 时的误报 `truncated: true` 并在 `context_lines > 0` 返回 `line_count`；`gateway/shell_pool.py` `_spawn_async` 将 `Path(cwd).exists()` 改为 `Path(cwd).is_dir()` 避免误传文件路径导致 ConPTY 派生崩溃；`gateway/server.py` `_result_is_logical_error` 扫描文本块而非硬编码 `blocks[0]`（`test_loop3_four_audit_fixes`）。
+    - **第 4 轮（1 项）**：`gateway/server.py` `_result_is_logical_error` 改用 `json.JSONDecoder().raw_decode` 并遍历全部 `TextContent` 块，根治 `ImageOptimizationMiddleware` 将 `[Image WebP ...]` 合并到 JSON 后导致含截图失败管线漏计 `tool_error_counts` / `recent_calls` 的问题（`test_loop4_logical_error_after_image_merge`）。
+    - **第 5 轮（全量复验）**：重启网关后实机验证全部修复（含截图失败管线准确计入 `tool_error_counts.call_subtool=1` 与 `recent_calls.ok=False`），全量单元测试 **42/42 PASS**、`scripts/e2e_verify.py` **24/24 PASS**、`scripts/status.ps1` 全项绿灯，零残留临时文件与临时会话。

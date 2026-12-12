@@ -421,7 +421,7 @@ class ConPTYShellPool:
         }
 
     async def _spawn_async(self, name: str, cwd: str | None = None) -> PersistentConPTYSession:
-        target_cwd = cwd if cwd and Path(cwd).exists() else self.default_cwd
+        target_cwd = cwd if cwd and Path(cwd).is_dir() else self.default_cwd
         argv = [self.pwsh_path, "-NoLogo", "-NoProfile"]
         proc = PtyProcess.spawn(argv, cwd=target_cwd, dimensions=(40, 512))
         sess = PersistentConPTYSession(name=name, cwd=target_cwd, proc=proc)
@@ -608,9 +608,23 @@ class ConPTYShellPool:
                     await asyncio.sleep(0.03)
 
                 sess.last_used = time.time()
-                clean_delta = _strip_raw_stdin_echo(strip_ansi(raw_delta).strip(), command)
-                out_text, truncated = truncate_output(clean_delta, max_output_chars)
                 if was_interrupted:
+                    await asyncio.sleep(0.20)
+                    trailing = sess.drain_buffer()
+                    if trailing:
+                        raw_delta += trailing
+                        if sess.active_token:
+                            sess.append_active_captured(trailing)
+                    int_clean_raw = strip_ansi(raw_delta)
+                    if sess.active_end_re:
+                        m_int_delta = sess.active_end_re.search(int_clean_raw)
+                        if m_int_delta:
+                            int_clean_raw = int_clean_raw[:m_int_delta.start()]
+                    int_stripped, parsed_cwd = _strip_internal_sentinels(int_clean_raw)
+                    if parsed_cwd:
+                        sess.cwd = parsed_cwd
+                    int_clean = _strip_raw_stdin_echo(int_stripped.strip(), command)
+                    out_text_int, truncated_int = truncate_output(int_clean, max_output_chars)
                     sess.clear_active()
                     return {
                         "ok": False,
@@ -619,10 +633,12 @@ class ConPTYShellPool:
                         "interrupted": True,
                         "running": False,
                         "cwd": sess.cwd,
-                        "truncated": truncated,
-                        "output": out_text,
+                        "truncated": truncated_int,
+                        "output": out_text_int,
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                     }
+                clean_delta = _strip_raw_stdin_echo(strip_ansi(raw_delta).strip(), command)
+                out_text, truncated = truncate_output(clean_delta, max_output_chars)
                 if sess._closed or not sess.proc.isalive():
                     sess.clear_active()
                     return {
@@ -868,8 +884,14 @@ class ConPTYShellPool:
                     after_int = sess.get_active_after_start()
                     m_int = end_re.search(after_int)
                     if m_int:
+                        parsed_end_cwd = m_int.group(3).replace("\n", "").strip()
+                        if parsed_end_cwd:
+                            sess.cwd = parsed_end_cwd
                         after_int = after_int[:m_int.start()]
-                    partial_int, truncated_int = truncate_output(after_int.strip(), max_output_chars)
+                    after_int_clean, parsed_cwd = _strip_internal_sentinels(after_int)
+                    if parsed_cwd:
+                        sess.cwd = parsed_cwd
+                    partial_int, truncated_int = truncate_output(after_int_clean.strip(), max_output_chars)
                     sess._interrupted_event.clear()
                     sess.clear_active()
                     sess.last_used = time.time()
