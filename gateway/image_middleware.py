@@ -32,7 +32,11 @@ class ImagePipeline:
         self.upload_token = upload_token
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(10.0, connect=4.0),
-            limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+            limits=httpx.Limits(
+                max_keepalive_connections=8,
+                max_connections=16,
+                keepalive_expiry=180.0,
+            ),
             http2=True,
             trust_env=False,
         )

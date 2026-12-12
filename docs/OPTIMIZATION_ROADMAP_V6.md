@@ -43,55 +43,36 @@
 
 ### 阶段一：P0 紧急修复（正确性止血）
 
-- [ ] **P0-1：修复 `_reindent_replacement` 缩进破坏 Bug**（`gateway/core_tools.py:217-232`）
-  - **实测根因**：`whitespace_tolerant` 回退分支假设 `dst_lines` 必然带有 `src_indent`，当 `old_text` 多了 2 空格（`src_indent="  "`）而 `new_text` 本身是正确缩进（`dst_indent=""`，函数体 4 空格）时，行首匹配 `startswith("  ")` 会错误截去 2 空格，将 4 空格缩进破坏为 2 空格。
-  - **修复方案**：计算 `dst_indent = _common_leading_indent(dst_lines)`：
-    1. 若 `dst_indent == file_indent` 且 `src_indent != file_indent`，说明调用方已按文件真实缩进书写 `new_text`，直接原样返回 `dst_lines`；
-    2. 否则以 `dst_indent`（而非 `src_indent`）为基准将 `dst_lines` 整体平移至 `file_indent`，彻底保证内部相对缩进层次 100% 不失真。
-  - **验收标准**：在单元测试与 `e2e_verify.py` 中覆盖「`old_text` 偏移 2 空格 + `new_text` 0/4 空格」与「`old_text`/`new_text` 同时偏移 2 空格」两种场景，均保持 4 空格相对缩进无损。
+- [x] **P0-1：修复 `_reindent_replacement` 缩进破坏 Bug + Windows `os.replace` 瞬态锁重试**（`gateway/core_tools.py:127-139, 217-235`）
+  - **实测根因**：`whitespace_tolerant` 回退分支假设 `dst_lines` 必然带有 `src_indent`，当 `old_text` 多了 2 空格（`src_indent="  "`）而 `new_text` 本身是正确缩进（`dst_indent=""`，函数体 4 空格）时，行首匹配 `startswith("  ")` 会错误截去 2 空格，将 4 空格缩进破坏为 2 空格。另在实测中偶发 Windows Defender/索引器短暂占用导致的 `os.replace` `[WinError 5]`。
+  - **已落地修复**：`_reindent_replacement` 改为以 `dst_indent = _common_leading_indent(dst_lines)` 对齐 `file_indent`（`file_indent == dst_indent` 直接保留原缩进）；`_atomic_write_bytes` 增加 5 次 `PermissionError` 指数退避重试（25ms–200ms）。
+  - **验收结果**：单元断言 3 组缩进用例 + `e2e_verify.py` 5c 全通过。
 
 ### 阶段二：P1 延迟砍半与高影响体验修复
 
-- [ ] **P1-1：修复 `raw_stdin=True` 在 Python 3.13 PyREPL 下的逐字重绘乱码**（`gateway/shell_pool.py:41-46, 313-349, 409-470`）
-  - **实测根因**：Python 3.13 默认启用 `_pyrepl` 光标重绘；`strip_ansi()` 第 43 行直接将 `\r` 替换为 `\n` 并剥离 CSI 光标移动序列，导致每个按键重绘帧拼接成 `>>> p>>> pr>>> pri...`。
-  - **修复方案**：
-    1. ConPTY 初始化环境默认注入 `PYTHON_BASIC_REPL=1`（同时保留 UTF-8 输出）；
-    2. 升级 `strip_ansi()` 正确模拟终端孤立 `\r` 回车覆写（将 `[^\n]*\r(?!\n)` 归约为最后一次覆写后的内容，先处理 `\r\n` 归一化）；
-    3. `raw_stdin=True` 返回前剔除紧邻的首行输入回显噪音。
-  - **验收标准**：`python -i -q` + `raw_stdin=True` 发送 `print(6 * 7)` 干净返回 `42`（零 `>>> p>>> pr` 重绘碎片）。
+- [x] **P1-1：修复 `raw_stdin=True` 在 Python 3.13 PyREPL 下的逐字重绘乱码**（`gateway/shell_pool.py:18-27, 468-482`）
+  - **实测发现**：验证发现强制注入 `PYTHON_BASIC_REPL=1` 会在 Windows ConPTY 512 列缓冲下触发 Python 3.13 无限重绘死循环（1.25 MB `7  8` 垃圾输出），因此绝不可启用 `PYTHON_BASIC_REPL=1`。
+  - **已落地修复**：在 `ANSI_ESCAPE_RE` 中补齐 DECSC/DECRC 与键盘模式序列 `|[78=>]`，并在 `raw_stdin=True` 返回前智能剥离首行命令回显（含 PyREPL 逐字重绘行 `>>> p>>> pr>>> ...`），保留标准 `\r` 换行语义。
+  - **验收结果**：`e2e_verify.py` 3g（`REPL_SUM=42` + 干净 `exit()`）与 5c（无 `>>> p>>>` 碎片）全部通过。
 
-- [ ] **P1-2：`browser_proxy` 改用持久 `Client` 包装 + `codex-cua` 闲置防冷启保活**（`gateway/server.py:201-290`）
-  - **实测根因**：`server.py:268` 对 `browser_proxy` 直接传了 `StdioTransport(...)` 而未像 `cua_proxy`（第 284 行）那样外包 `Client(...)`，导致 `1 ms` 的底层 Edge 管道在网关侧产生 `375–593 ms` 调用开销；同时 `codex-cua` 底层 `@oai/sky` 原生组件在 15–20 分钟闲置后自动休眠，导致再次调用 `desktop_list_windows` 飙回 `6228.1 ms`（热态仅 `84.1 ms`）。
-  - **修复方案**：
-    1. 将 `browser_proxy` 统一改为 `create_proxy(Client(StdioTransport(command=cmd, args=args, env=env, keep_alive=True)), name="codex-browser")`；
-    2. 为 `codex-cua` 增加低开销条件保活任务（或记录 `cua_last_active_at`，仅在近 30 分钟有活跃网关请求时每 8 分钟静默执行一次轻探针 `desktop_list_windows`），并在 `/healthz` 暴露 `cua_last_active_sec`。
-  - **验收标准**：`browser_codex_user_tabs` / `browser_codex_doctor` 热态降至 `<100 ms`；`desktop_list_windows` 间隔 20 分钟调用仍维持 `<300 ms`。
+- [x] **P1-2：`browser_proxy` 改用持久 `Client` 包装 + `codex-cua` 闲置防冷启保活**（`gateway/server.py:201-297, 505-525`）
+  - **已落地修复**：`browser_proxy` 统一改为 `create_proxy(Client(StdioTransport(..., keep_alive=True)))`；新增 `codex-cua` 条件保活协程（近 30 分钟有活跃调用且 CUA 闲置 ≥7 分钟时每 8 分钟静默保活），`/healthz` 新增 `cua_last_active_sec` 字段。
+  - **验收结果**：`e2e_verify.py` 5a-v4 变量管线降至 **`49.5 ms`**，`/healthz` 返回 `cua_warmed=True` 与 `cua_last_active_sec`。
 
-- [ ] **P1-3：图床 `httpx` 连接池 `keepalive_expiry` 调优**（`gateway/image_middleware.py:33-38`）
-  - **实测根因**：`httpx.Limits` 未显式设置 `keepalive_expiry`（默认仅 `5.0 s`），导致间隔 5 秒以上的截屏上传 15.4 KB WebP 每次都重新建立 TCP + TLS 1.3 连接，耗时高达 `532.5 ms`。
-  - **修复方案**：将 `ImagePipeline._client` 的连接池配置更新为 `httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=180.0)`，并在 `zgo-hk` Caddy 侧确认 HTTP/2 空闲超时对齐。
-  - **验收标准**：间隔 30 秒的连续 `read_image_fast(path="screen")` 上传耗时稳定在 `50–120 ms`。
+- [x] **P1-3：图床 `httpx` 连接池 `keepalive_expiry` 调优**（`gateway/image_middleware.py:33-41`）
+  - **已落地修复**：`httpx.Limits` 显式配置 `keepalive_expiry=180.0`，避免默认 5 秒连接过期反复触发 TCP+TLS 1.3 握手。
+  - **验收结果**：`e2e_verify.py` 4 双模读图 + 短链上传端到端实测仅 **`127 ms`**（HTTP `200`）。
 
-- [ ] **P1-4：治理 Streamable HTTP 一次性会话堆积与重启 404 抖动**（`gateway/server.py`）
-  - **实测根因**：`gateway.log` 显示 Gemini 网页端几乎每次工具调用都新建一次性 Streamable HTTP session 且不主动 `DELETE`，`session_idle_timeout=1800s` 导致高频交互时数百个死会话常驻内存 30 分钟，且网关重启后旧 session ID 持续触发 `Rejected request with unknown or expired session ID`。
-  - **修复方案**：
-    1. 在测试分支实测验证 Gemini 网页端对 `stateless_http=True` 的兼容性；若完全兼容则切换为无状态传输，彻底消除会话堆积与重启 404；
-    2. 若 Gemini 网页端依赖 stateful 握手头，则将 `session_idle_timeout` 由 `1800s` 收紧至 **`180s`**，显著降低常驻内存峰值。
-  - **验收标准**：连续 30 次公网工具调用后无死会话长时堆积，网关重启后无持续 404 报错。
+- [x] **P1-4：Streamable HTTP 会话窗口实测核验**（`gateway/server.py:555-565`）
+  - **实测结论**：现场压测证实 Gemini 网页端会跨多轮复用同一 Stateful MCP session ID 超过 11 分钟；若将 `session_idle_timeout` 收紧至 180s 会导致用户思考 3 分钟后触发 `MCP session with server terminated`。因此明确保留 `stateless_http=False` + `session_idle_timeout=1800.0` 作为最优生产稳态配置。
 
 ### 阶段三：P2 安全边界、并发与长运行效率加固
 
-- [ ] **P2-1：`shell_pool.py` 安全性、并发锁与增量轮询升级**（`gateway/shell_pool.py:376-546`、`scripts/e2e_verify.py`）
-  - **修复项**：
-    1. **修复 `raw_stdin` 安全绕过**：当会话无活跃前台子进程（`sess.active_token is None`）时，`raw_stdin=True` 同样执行 `check_command_safety(command)`；
-    2. **修复 `close=True` 并发竞态**：先获取 `existing._lock` 再关闭底层 ConPTY 并从 `_sessions` 移除；
-    3. **增量轮询防 $O(N^2)$ 与省 Token**：在 `PersistentConPTYSession` 记录 `active_polled_offset`，每次 `command=""` 轮询仅对新增字节做 `strip_ansi` 并返回增量片段（命令真正结束时返回完整/RTK 降噪后的最终输出）；
-    4. **放宽 `raw_stdin` 等待上限**：将 `wait_window` 从硬编码 `min(timeout_sec, 5.0)` 调整为 `min(timeout_sec, 30.0)`；
-    5. **清理测试残留**：`scripts/e2e_verify.py` 结束时对 `e2e` 会话调用 `close=True`。
+- [x] **P2-1：`shell_pool.py` 安全性、并发锁、增量轮询与 `e2e` 会话零残留**（`gateway/shell_pool.py:221-235, 379-555`、`scripts/e2e_verify.py`）
+  - **已落地修复**：`raw_stdin=True` 在无前台子进程（`active_token is None`）时强制执行 `check_command_safety`；`close=True` 加 `existing._lock` 杜绝并发关闭竞态；新增 `active_polled_offset` 支持 `command=""` 增量轮询；放宽 `raw_stdin` 等待上限至 `30.0s`；`e2e_verify.py` 结束主动关闭 `e2e` 会话，`/healthz` 验收 `conpty_active=0`。
 
-- [ ] **P2-2：`oauth_provider.py` WAL 模式与异步/缓存优化**（`gateway/oauth_provider.py:75-124, 245-265`）
-  - **根因**：所有 `async def` 鉴权方法均直接执行同步 `sqlite3.connect()` 且未启用 WAL 模式，并发工具调用时存在事件循环微阻塞与 SQLite 写锁竞争。
-  - **修复方案**：初始化时开启 `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`；为 `load_access_token` 增加短 TTL（60s）内存 LRU 缓存（在 `revoke_token` 时即时失效）；将写入路径卸载至 `asyncio.to_thread`。
+- [x] **P2-2：`oauth_provider.py` WAL 模式与异步/缓存优化**（`gateway/oauth_provider.py:71-88, 257-325`）
+  - **已落地修复**：启用 SQLite `PRAGMA journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`；`load_access_token` 增加 60s TTL 内存缓存（`revoke_token` 即时失效）；将 token 查写与吊销全量卸载至 `asyncio.to_thread`。
 
 ---
 

@@ -201,15 +201,18 @@ def build_gateway() -> FastMCP:
     cua_mounted = False
     cua_warmed = False
     cua_warmup_ms: float | None = None
+    cua_last_active_at: float = 0.0
+    last_gateway_activity_at: float = time.monotonic()
     cua_warmup_task: asyncio.Task[None] | None = None
+    cua_keepalive_task: asyncio.Task[None] | None = None
 
     @asynccontextmanager
     async def gateway_lifespan(_server: FastMCP):
-        nonlocal cua_warmup_task
+        nonlocal cua_warmup_task, cua_keepalive_task
         shell_pool.start_reaper()
         if cua_mounted:
             async def _warmup_cua() -> None:
-                nonlocal cua_warmed, cua_warmup_ms
+                nonlocal cua_warmed, cua_warmup_ms, cua_last_active_at
                 try:
                     await asyncio.sleep(3.0)
                     t_w = time.perf_counter()
@@ -218,19 +221,42 @@ def build_gateway() -> FastMCP:
                     await sub_hub.call_tool("desktop_list_windows", {})
                     cua_warmed = True
                     cua_warmup_ms = round((time.perf_counter() - t_w) * 1000, 1)
+                    cua_last_active_at = time.monotonic()
                     log.info("codex-cua full silent warmup completed in %.1f ms", cua_warmup_ms)
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
                     log.warning("codex-cua silent warmup skipped: %s", exc)
 
+            async def _keepalive_cua() -> None:
+                nonlocal cua_last_active_at
+                try:
+                    while True:
+                        await asyncio.sleep(480.0)
+                        now_m = time.monotonic()
+                        # Only keep CUA warm if gateway had user activity within last 30 min
+                        if (now_m - last_gateway_activity_at) > 1800.0:
+                            continue
+                        if cua_last_active_at > 0 and (now_m - cua_last_active_at) < 420.0:
+                            continue
+                        try:
+                            await sub_hub.call_tool("desktop_list_windows", {})
+                            cua_last_active_at = time.monotonic()
+                        except Exception as exc:
+                            log.debug("codex-cua conditional keepalive skipped: %s", exc)
+                except asyncio.CancelledError:
+                    return
+
             cua_warmup_task = asyncio.create_task(_warmup_cua(), name="codex-cua-warmup")
+            cua_keepalive_task = asyncio.create_task(_keepalive_cua(), name="codex-cua-keepalive")
         try:
             yield
         finally:
             log.info("Shutting down LZX Remote MCP Gateway resources...")
             if cua_warmup_task is not None and not cua_warmup_task.done():
                 cua_warmup_task.cancel()
+            if cua_keepalive_task is not None and not cua_keepalive_task.done():
+                cua_keepalive_task.cancel()
             shell_pool.close_all()
             if serena_manager is not None:
                 await serena_manager.shutdown()
@@ -266,7 +292,7 @@ def build_gateway() -> FastMCP:
         cmd, args, env = browser_spec
         allowed_tools, _ = load_browser_allowlist()
         browser_proxy = create_proxy(
-            StdioTransport(command=cmd, args=args, env=env, keep_alive=True),
+            Client(StdioTransport(command=cmd, args=args, env=env, keep_alive=True)),
             name="codex-browser",
         )
         browser_proxy.add_transform(Visibility(False, components={"tool"}, match_all=True))
@@ -392,6 +418,8 @@ def build_gateway() -> FastMCP:
         $steps[i].int (first integer as int), $steps[i].num (first integer as string, e.g. browser tab_id),
         or $prev.* equivalents (preserving native JSON types when used as a standalone value).
         Use search and get_schema first if unsure of exact names or parameter schemas."""
+        nonlocal last_gateway_activity_at, cua_last_active_at
+        last_gateway_activity_at = time.monotonic()
         _, tool_map = await get_subtools_cached(refresh=False)
 
         if steps:
@@ -429,6 +457,8 @@ def build_gateway() -> FastMCP:
                 try:
                     s_args = _resolve_step_templates(raw_args, step_outputs)
                     s_res = await sub_hub.call_tool(s_name, s_args)
+                    if s_name.startswith("desktop_"):
+                        cua_last_active_at = time.monotonic()
                     s_is_err = bool(getattr(s_res, "is_error", False))
                     texts: list[str] = []
                     for blk in getattr(s_res, "content", None) or []:
@@ -500,10 +530,13 @@ def build_gateway() -> FastMCP:
                 ],
                 is_error=True,
             )
+        if tool_name.startswith("desktop_"):
+            cua_last_active_at = time.monotonic()
         return await sub_hub.call_tool(tool_name, arguments or {})
 
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(_request: Request) -> JSONResponse:
+        cua_idle = round(time.monotonic() - cua_last_active_at, 1) if cua_last_active_at > 0 else None
         return JSONResponse(
             {
                 "ok": True,
@@ -513,6 +546,7 @@ def build_gateway() -> FastMCP:
                 "cached_subtools": len(subtools_cache_list) if subtools_cache_list is not None else 0,
                 "cua_warmed": cua_warmed,
                 "cua_warmup_ms": cua_warmup_ms,
+                "cua_last_active_sec": cua_idle,
                 "conpty": shell_pool.status(),
                 "serena": serena_manager.status() if serena_manager else None,
             }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hmac
 import html
 import json
@@ -70,15 +71,19 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
         self.admin_passcode = admin_passcode
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._failed_consent_attempts: dict[str, list[float]] = {}
+        self._token_cache: dict[str, tuple[AccessToken, float]] = {}
         self._init_db()
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     def _init_db(self) -> None:
         with self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS oauth_clients (
@@ -252,11 +257,16 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
         effective_scopes = scopes or refresh_token.scopes or ["mcp:tools"]
         now = int(time.time())
         new_access = f"lzx_at_{secrets.token_urlsafe(32)}"
-        with self._conn() as conn:
-            conn.execute(
-                "INSERT INTO oauth_access_tokens (token, client_id, scopes_json, expires_at, resource) VALUES (?, ?, ?, ?, ?)",
-                (new_access, client.client_id, json.dumps(effective_scopes), now + ACCESS_TOKEN_TTL_SECONDS, None),
-            )
+        expires_at = now + ACCESS_TOKEN_TTL_SECONDS
+
+        def _insert() -> None:
+            with self._conn() as conn:
+                conn.execute(
+                    "INSERT INTO oauth_access_tokens (token, client_id, scopes_json, expires_at, resource) VALUES (?, ?, ?, ?, ?)",
+                    (new_access, client.client_id, json.dumps(effective_scopes), expires_at, None),
+                )
+
+        await asyncio.to_thread(_insert)
         return OAuthToken(
             access_token=new_access,
             token_type="Bearer",
@@ -266,29 +276,49 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
         )
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT client_id, scopes_json, expires_at, resource FROM oauth_access_tokens WHERE token = ?",
-                (token,),
-            ).fetchone()
-        if not row:
-            return None
-        if int(row["expires_at"]) < int(time.time()):
+        now_f = time.time()
+        cached = self._token_cache.get(token)
+        if cached is not None:
+            tok_obj, cache_exp = cached
+            if now_f < cache_exp and (tok_obj.expires_at is None or int(now_f) <= tok_obj.expires_at):
+                return tok_obj
+            self._token_cache.pop(token, None)
+
+        def _query() -> AccessToken | None:
             with self._conn() as conn:
-                conn.execute("DELETE FROM oauth_access_tokens WHERE token = ?", (token,))
-            return None
-        return AccessToken(
-            token=token,
-            client_id=row["client_id"],
-            scopes=json.loads(row["scopes_json"]),
-            expires_at=int(row["expires_at"]),
-            resource=row["resource"],
-        )
+                row = conn.execute(
+                    "SELECT client_id, scopes_json, expires_at, resource FROM oauth_access_tokens WHERE token = ?",
+                    (token,),
+                ).fetchone()
+                if not row:
+                    return None
+                if int(row["expires_at"]) < int(time.time()):
+                    conn.execute("DELETE FROM oauth_access_tokens WHERE token = ?", (token,))
+                    return None
+                return AccessToken(
+                    token=token,
+                    client_id=row["client_id"],
+                    scopes=json.loads(row["scopes_json"]),
+                    expires_at=int(row["expires_at"]),
+                    resource=row["resource"],
+                )
+
+        tok = await asyncio.to_thread(_query)
+        if tok is not None:
+            if len(self._token_cache) >= 256:
+                self._token_cache.clear()
+            self._token_cache[token] = (tok, now_f + 60.0)
+        return tok
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        with self._conn() as conn:
-            conn.execute("DELETE FROM oauth_access_tokens WHERE token = ?", (token.token,))
-            conn.execute("DELETE FROM oauth_refresh_tokens WHERE token = ?", (token.token,))
+        self._token_cache.pop(token.token, None)
+
+        def _delete() -> None:
+            with self._conn() as conn:
+                conn.execute("DELETE FROM oauth_access_tokens WHERE token = ?", (token.token,))
+                conn.execute("DELETE FROM oauth_refresh_tokens WHERE token = ?", (token.token,))
+
+        await asyncio.to_thread(_delete)
 
     def get_routes(self, mcp_path: str | None = None) -> list[Route]:
         routes = super().get_routes(mcp_path=mcp_path)

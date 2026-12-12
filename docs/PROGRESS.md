@@ -73,6 +73,12 @@
     3. 补齐 `codex_finalize` 白名单，闭合接管用户标签后的释放路径。
     4. 为 `call_subtool(steps=...)` 新增 `$prev.num` / `$prev.int` 提取语法，单 RTT 3 步浏览器管线（`create_tab` → `evaluate` → `close_tab`）实测 **316 ms**。
   - **全量回归**：公网 `https://lzx-mcp-hk.duckdns.org` 全量 `scripts/e2e_verify.py` 20 项 100% 通过，30 项深度压测全部达标。
-- [ ] **M8：V6 深度审计修复与延迟/并发极致优化（规划已定版，详见 `docs/OPTIMIZATION_ROADMAP_V6.md`）**
-  - **已同步**：完成 V5 全链路真机压测与 Desktop Commander v0.3.5 并测对比，归档 `docs/OPTIMIZATION_ROADMAP_V6.md` 并同步更新 `local-agent-workflow` 技能。
-  - **待落地**：P0-1（`_reindent_replacement` 缩进修复）→ P1-1（`PYTHON_BASIC_REPL=1` + `\r` 覆写清洗）→ P1-2（`browser_proxy` 持久 `Client` + `codex-cua` 条件保活）→ P1-3（`httpx` `keepalive_expiry=180.0`）→ P1-4（Streamable HTTP 会话治理）→ P2-1（`shell_pool` 安全/锁/增量轮询）→ P2-2（SQLite WAL + Token 缓存）。
+- [x] **M8：V6 深度审计修复与延迟/并发极致优化全量落地（2026-12-12，详见 `docs/OPTIMIZATION_ROADMAP_V6.md`）**
+  - **P0/P1 全部落地并验收**：
+    - `gateway/core_tools.py`：修复 `_reindent_replacement` 在 `old_text`/`new_text` 基准缩进不一致时破坏代码缩进的 P0 缺陷，并为 `_atomic_write_bytes` 新增 5 次 Windows `PermissionError` 指数退避重试。
+    - `gateway/shell_pool.py`：补齐 `ANSI_ESCAPE_RE` DECSC/DECRC (`\x1b[78=>]`) 与 `raw_stdin` 首行 PyREPL 逐字回显剥离；补齐 `raw_stdin` 无前台子进程时的安全校验、`close=True` 锁保护、`active_polled_offset` 增量轮询与 `30s` REPL 等待上限。
+    - `gateway/server.py`：`browser_proxy` 统一改为 `Client(StdioTransport(..., keep_alive=True))` 持久会话；新增 `codex-cua` 条件后台保活及 `/healthz` `cua_last_active_sec`；实测确认 Gemini 网页端跨轮复用 Stateful 会话 >11 分钟，保留 `session_idle_timeout=1800s`。
+    - `gateway/image_middleware.py`：`httpx.Limits` 启用 `keepalive_expiry=180.0`，双模读图 + 短链上传端到端降至 **127 ms**。
+  - **P2 与回归验收**：
+    - `gateway/oauth_provider.py`：启用 SQLite WAL 模式、`busy_timeout=5000`、60s Token 内存缓存与 `asyncio.to_thread` 异步卸载。
+    - `scripts/e2e_verify.py` 新增 V6 回归项（5c）并主动清理 `e2e` 会话，公网全量 21 项 **100% PASS**（`get_schema` **8.7 ms**、CUA 2 步变量管线 **49.5 ms**、双模读图 **127 ms**、`conpty_active=0`），并同步更新 `local-agent-workflow` 技能。

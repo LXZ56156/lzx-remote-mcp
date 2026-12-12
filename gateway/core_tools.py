@@ -127,8 +127,15 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
                 os.fsync(tf.fileno())
             except OSError:
                 pass
-        os.replace(tmp_path, path)
-        tmp_path = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.025 * (2**attempt))
     finally:
         if tmp_path is not None and tmp_path.exists():
             try:
@@ -217,15 +224,18 @@ def _common_leading_indent(lines: list[str]) -> str:
 def _reindent_replacement(matched_lines: list[str], src_lines: list[str], dst_lines: list[str]) -> list[str]:
     file_indent = _common_leading_indent(matched_lines)
     src_indent = _common_leading_indent(src_lines)
-    if file_indent == src_indent:
+    dst_indent = _common_leading_indent(dst_lines)
+    if file_indent == dst_indent:
+        return dst_lines
+    if file_indent == src_indent and dst_indent == src_indent:
         return dst_lines
     adjusted: list[str] = []
     for line in dst_lines:
         if not line.strip():
             adjusted.append("")
-        elif src_indent and line.startswith(src_indent):
-            adjusted.append(file_indent + line[len(src_indent) :])
-        elif not src_indent:
+        elif dst_indent and line.startswith(dst_indent):
+            adjusted.append(file_indent + line[len(dst_indent) :])
+        elif not dst_indent:
             adjusted.append(file_indent + line)
         else:
             adjusted.append(file_indent + line.lstrip(" \t"))

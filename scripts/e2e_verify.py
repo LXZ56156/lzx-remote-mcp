@@ -615,7 +615,52 @@ async def main() -> None:
         assert not getattr(r_serena_act, "is_error", False) and "session" not in serena_act_txt.lower()[:80], f"P1-3 Serena auto-session failed: {serena_act_txt[:300]}"
         print(f"[PASS] 5b. P1-3 lazy Serena auto-session (serena_activate_project without session param): OK ({len(serena_act_txt)} chars)")
 
-    # P3-1 / V5 P3-3: Verify enhanced /healthz fields including cua_warmed
+        # V6 regression: P0-1 indent preservation, P1-1 clean Python REPL, P2-1 raw_stdin safety + close e2e session
+        v6_tmp = Path(tempfile.mkdtemp(prefix="lzx_v6_e2e_"))
+        try:
+            v6_py = str(v6_tmp / "indent_test.py")
+            await client.call_tool(
+                "write_or_edit_file",
+                {"path": v6_py, "mode": "write", "content": 'def greet(name: str) -> str:\n    return f"Hello, {name}!"\n'},
+            )
+            r_v6_ed = await client.call_tool(
+                "write_or_edit_file",
+                {
+                    "path": v6_py,
+                    "mode": "edit",
+                    "old_text": '  def greet(name: str) -> str:\n      return f"Hello, {name}!"',
+                    "new_text": 'def greet(name: str) -> str:\n    return f"Hi, {name}!"',
+                },
+            )
+            d_v6_ed = json.loads(r_v6_ed.content[0].text)
+            assert d_v6_ed["ok"] and d_v6_ed.get("match_strategy") == "whitespace_tolerant"
+            assert '    return f"Hi, {name}!"' in Path(v6_py).read_text(encoding="utf-8"), "V6 P0-1 indent corrupted!"
+        finally:
+            import shutil as _shutil_v6
+            _shutil_v6.rmtree(v6_tmp, ignore_errors=True)
+
+        # V6 P2-1: raw_stdin on idle PowerShell prompt must still enforce safety guardrail
+        r_v6_guard = await client.call_tool(
+            "shell_run",
+            {"command": "diskpart", "session": "e2e", "raw_stdin": True},
+        )
+        d_v6_guard = json.loads(r_v6_guard.content[0].text)
+        assert not d_v6_guard["ok"] and "safety guardrail" in d_v6_guard.get("error", ""), f"V6 P2-1 raw_stdin safety bypass: {d_v6_guard}"
+
+        # V6 P1-1: clean Python 3.13 REPL without PyREPL echo spam
+        await client.call_tool("shell_run", {"command": "python -i -q", "session": "e2e_v6_repl", "timeout_sec": 2})
+        r_v6_repl = await client.call_tool("shell_run", {"command": "print(6 * 7)", "session": "e2e_v6_repl", "raw_stdin": True})
+        d_v6_repl = json.loads(r_v6_repl.content[0].text)
+        assert d_v6_repl["ok"] and "42" in d_v6_repl["output"] and ">>> p>>>" not in d_v6_repl["output"], f"V6 P1-1 PyREPL spam: {d_v6_repl}"
+        await client.call_tool("shell_run", {"command": "", "session": "e2e_v6_repl", "close": True})
+
+        # V6 P2-1: close e2e session cleanly so no ConPTY session leaks after test
+        r_v6_cls = await client.call_tool("shell_run", {"command": "", "session": "e2e", "close": True})
+        d_v6_cls = json.loads(r_v6_cls.content[0].text)
+        assert d_v6_cls["ok"] and d_v6_cls.get("closed") is True
+        print("[PASS] 5c. V6 regression: P0-1 indent preservation, P1-1 clean PyREPL, P2-1 raw_stdin safety & session cleanup")
+
+    # P3-1 / V5 P3-3 / V6 P1-2: Verify enhanced /healthz fields including cua_warmed & cua_last_active_sec
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as hc:
         rh = await hc.get("/healthz")
         assert rh.status_code == 200
@@ -624,10 +669,13 @@ async def main() -> None:
             hz["ok"]
             and "conpty" in hz
             and "e2e_poll" not in hz["conpty"]["session_names"]
+            and "e2e" not in hz["conpty"]["session_names"]
+            and "e2e_v6_repl" not in hz["conpty"]["session_names"]
             and hz["cached_subtools"] >= 52
             and "cua_warmed" in hz
+            and "cua_last_active_sec" in hz
             and hz["serena"]["session_ready"] is True
-        ), f"V5 /healthz incomplete: {hz}"
+        ), f"V6 /healthz incomplete: {hz}"
         print(
             f"[PASS] 6. V5 /healthz enhanced: cached_subtools={hz['cached_subtools']}, "
             f"cua_warmed={hz['cua_warmed']} ({hz.get('cua_warmup_ms')}ms), "

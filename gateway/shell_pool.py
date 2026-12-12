@@ -218,6 +218,7 @@ class PersistentConPTYSession:
     active_started_at: float = 0.0
     active_compact: bool = True
     active_captured: str = ""
+    active_polled_offset: int = 0
 
     def clear_active(self) -> None:
         self.active_token = None
@@ -227,6 +228,7 @@ class PersistentConPTYSession:
         self.active_started_at = 0.0
         self.active_compact = True
         self.active_captured = ""
+        self.active_polled_offset = 0
 
     def start_reader(self) -> None:
         def _loop() -> None:
@@ -374,9 +376,11 @@ class ConPTYShellPool:
         compact: bool = True,
     ) -> dict[str, Any]:
         if close:
-            existing = self._sessions.pop(session, None)
+            existing = self._sessions.get(session)
             if existing is not None:
-                existing.close()
+                async with existing._lock:
+                    self._sessions.pop(session, None)
+                    existing.close()
                 return {"ok": True, "session": session, "closed": True, "was_active": True}
             return {"ok": True, "session": session, "closed": True, "was_active": False}
 
@@ -407,9 +411,14 @@ class ConPTYShellPool:
                 }
 
             if raw_stdin:
+                # Enforce safety guardrails if no active foreground command is running (raw PowerShell prompt)
+                if command and sess.active_token is None:
+                    blocked = check_command_safety(command)
+                    if blocked:
+                        return {"ok": False, "session": session, "error": blocked}
                 # Write raw stdin directly to an interactive process (python -i, gdb, ssh, y/n prompts)
                 sess.proc.write(command + "\r\n")
-                wait_window = min(timeout_sec, 5.0)
+                wait_window = min(timeout_sec, 30.0)
                 deadline = time.perf_counter() + wait_window
                 raw_delta = ""
                 last_data_at: float | None = None
@@ -457,6 +466,17 @@ class ConPTYShellPool:
 
                 sess.last_used = time.time()
                 clean_delta = strip_ansi(raw_delta).strip()
+                # Strip echoed command line (including PyREPL progressive redraws like '>>> p>>> pr>>> print(...)')
+                if command.strip() and clean_delta:
+                    delta_lines = clean_delta.splitlines()
+                    first_stripped = delta_lines[0].strip()
+                    cmd_stripped = command.strip()
+                    if (
+                        first_stripped == cmd_stripped
+                        or first_stripped.endswith(f">>> {cmd_stripped}")
+                        or first_stripped.endswith(f"... {cmd_stripped}")
+                    ):
+                        clean_delta = "\n".join(delta_lines[1:]).strip()
                 out_text, truncated = truncate_output(clean_delta, max_output_chars)
                 return {
                     "ok": True,
@@ -516,15 +536,18 @@ class ConPTYShellPool:
                             break
                         await asyncio.sleep(0.03)
 
-                    clean_final = strip_ansi(sess.active_captured)
-                    idx = clean_final.find(sess.active_start_marker)
-                    partial_raw = clean_final[idx + len(sess.active_start_marker):] if idx != -1 else clean_final
+                    new_slice = sess.active_captured[sess.active_polled_offset :]
+                    sess.active_polled_offset = len(sess.active_captured)
+                    clean_delta = strip_ansi(new_slice)
+                    idx = clean_delta.find(sess.active_start_marker)
+                    partial_raw = clean_delta[idx + len(sess.active_start_marker):] if idx != -1 else clean_delta
                     partial_raw = partial_raw.strip()
                     out_text, truncated = truncate_output(partial_raw, max_output_chars)
                     return {
                         "ok": True,
                         "session": session,
                         "running": sess.proc.isalive(),
+                        "incremental": True,
                         "cwd": sess.cwd,
                         "truncated": truncated,
                         "output": out_text,
@@ -636,6 +659,7 @@ class ConPTYShellPool:
             sess.active_started_at = t0
             sess.active_compact = compact
             sess.active_captured = captured
+            sess.active_polled_offset = len(captured)
             return {
                 "ok": False,
                 "session": session,
