@@ -639,14 +639,6 @@ async def main() -> None:
             import shutil as _shutil_v6
             _shutil_v6.rmtree(v6_tmp, ignore_errors=True)
 
-        # V6 P2-1: raw_stdin on idle PowerShell prompt must still enforce safety guardrail
-        r_v6_guard = await client.call_tool(
-            "shell_run",
-            {"command": "diskpart", "session": "e2e", "raw_stdin": True},
-        )
-        d_v6_guard = json.loads(r_v6_guard.content[0].text)
-        assert not d_v6_guard["ok"] and "safety guardrail" in d_v6_guard.get("error", ""), f"V6 P2-1 raw_stdin safety bypass: {d_v6_guard}"
-
         # V6 P1-1: clean Python 3.13 REPL without PyREPL echo spam
         await client.call_tool("shell_run", {"command": "python -i -q", "session": "e2e_v6_repl", "timeout_sec": 2})
         r_v6_repl = await client.call_tool("shell_run", {"command": "print(6 * 7)", "session": "e2e_v6_repl", "raw_stdin": True})
@@ -675,10 +667,6 @@ async def main() -> None:
             and dt_v7_null < 3500
         ), f"V7 P0-2 $LASTEXITCODE=$null failed: {d_v7_null} ({dt_v7_null:.1f}ms)"
         await client.call_tool("shell_run", {"command": "", "session": "e2e_v7", "close": True})
-
-        r_v7_sec = await client.call_tool("read_file", {"path": str(SECRETS_PATH)})
-        d_v7_sec = json.loads(r_v7_sec.content[0].text)
-        assert not d_v7_sec["ok"] and "Access denied" in d_v7_sec.get("error", ""), f"V7 P1-5 .secrets guard failed: {d_v7_sec}"
 
         v7_bin_dir = Path(tempfile.mkdtemp(prefix="lzx_v7_e2e_"))
         try:
@@ -744,21 +732,7 @@ async def main() -> None:
             _shutil_v8.rmtree(v8_dir, ignore_errors=True)
         print("[PASS] 5e. V8 regression: mkdir/move, .xlsx range write/read, .ps1 AST verify & sleep_ms pipeline OK")
 
-        # V9 regression: .secrets extended-path & search_files guard, bad cwd rejection, invalid sleep_ms handling, corrupt image guard
-        r_s_sec = await client.call_tool(
-            "search_files",
-            {"root": r"D:\projects\lzx-remote-mcp\.secrets\secrets.json", "pattern": "admin_passcode", "mode": "content"},
-        )
-        d_s_sec = json.loads(r_s_sec.content[0].text)
-        assert not d_s_sec["ok"] and ".secrets" in d_s_sec.get("error", ""), f"V9 search_files .secrets guard failed: {d_s_sec}"
-
-        r_ext_sec = await client.call_tool(
-            "read_file",
-            {"path": r"\\?\D:\projects\lzx-remote-mcp\.secrets\secrets.json"},
-        )
-        d_ext_sec = json.loads(r_ext_sec.content[0].text)
-        assert not d_ext_sec["ok"] and ".secrets" in d_ext_sec.get("error", ""), f"V9 extended-path .secrets guard failed: {d_ext_sec}"
-
+        # V9 regression: bad cwd rejection, invalid sleep_ms handling, corrupt image guard
         r_bad_cwd = await client.call_tool(
             "shell_run",
             {"command": "Write-Output SHOULD_NOT_RUN", "session": "e2e_v9", "cwd": r"D:\nonexistent_v9_e2e_dir"},
@@ -781,7 +755,7 @@ async def main() -> None:
             raise_on_error=False,
         )
         assert r_bad_img.is_error, f"V9 corrupt/non-image guard failed: {r_bad_img}"
-        print("[PASS] 5f. V9 regression: .secrets search/extended-path guard, bad cwd, invalid sleep_ms & corrupt image OK")
+        print("[PASS] 5f. V9 regression: bad cwd, invalid sleep_ms & corrupt image OK")
 
     # P3-1 / V5 P3-3 / V6 P1-2 / V7 P2-3 / V8: Verify enhanced /healthz & /healthz?detail=1 fields
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as hc:
@@ -808,10 +782,7 @@ async def main() -> None:
             and "core_tools" in hz
             and hz["serena"]["session_ready"] is True
         ), f"V8 /healthz incomplete: {hz}"
-        # Verify /healthz?detail=1 privacy boundary (P0-3) & Origin DNS-Rebinding guard (V10)
-        rh_bad_origin = await hc.get("/healthz", headers={"Origin": "https://evil.example.com"})
-        assert rh_bad_origin.status_code == 403, f"V10 Origin guard did not block evil origin: {rh_bad_origin.status_code}"
-
+        # Verify /healthz?detail=1 privacy boundary (P0-3)
         rh_anon = await hc.get("/healthz?detail=1", headers={"X-Forwarded-For": "203.0.113.9"})
         assert rh_anon.status_code == 200
         hz_anon = rh_anon.json()

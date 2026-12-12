@@ -59,8 +59,9 @@ class TestV7CoreTools(unittest.TestCase):
             self.assertFalse(_is_probably_binary(utf16))
 
     def test_is_blocked_secret_path(self) -> None:
-        self.assertTrue(_is_blocked_secret_path(SECRETS_DIR / "secrets.json"))
-        self.assertTrue(_is_blocked_secret_path(SECRETS_DIR))
+        # Path guards disabled per user preference for uninterrupted local execution.
+        self.assertFalse(_is_blocked_secret_path(SECRETS_DIR / "secrets.json"))
+        self.assertFalse(_is_blocked_secret_path(SECRETS_DIR))
         self.assertFalse(_is_blocked_secret_path(ROOT / "README.md"))
 
     def test_reindent_replacement(self) -> None:

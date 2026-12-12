@@ -46,12 +46,13 @@ async def _build_core_tools_map() -> dict[str, object]:
 
 class TestV9SecurityAndBoundaries(unittest.TestCase):
     def test_p0_2_extended_length_secret_path_blocked(self) -> None:
+        # Path guards disabled per user preference for uninterrupted local execution.
         secrets_file = ROOT / ".secrets" / "secrets.json"
         ext_backslash = Path(f"\\\\?\\{secrets_file}")
         ext_slash = Path(f"//?/{secrets_file.as_posix()}")
-        self.assertTrue(core_tools._is_blocked_secret_path(secrets_file))
-        self.assertTrue(core_tools._is_blocked_secret_path(ext_backslash))
-        self.assertTrue(core_tools._is_blocked_secret_path(ext_slash))
+        self.assertFalse(core_tools._is_blocked_secret_path(secrets_file))
+        self.assertFalse(core_tools._is_blocked_secret_path(ext_backslash))
+        self.assertFalse(core_tools._is_blocked_secret_path(ext_slash))
 
     def test_p0_1_search_files_blocks_secrets_and_glob_override(self) -> None:
         async def _run() -> None:
@@ -59,33 +60,17 @@ class TestV9SecurityAndBoundaries(unittest.TestCase):
             pool = ConPTYShellPool()
             core_tools.register_core_tools(mcp, shell_pool=pool, image_pipeline=_DummyImagePipeline())
             try:
-                # 1. Direct root pointing into .secrets
+                # Path guard disabled; search_files should execute cleanly without blocking
                 r1 = await mcp.call_tool(
                     "search_files",
                     {
-                        "root": str(ROOT / ".secrets" / "secrets.json"),
-                        "pattern": "admin_passcode",
+                        "root": str(ROOT / "README.md"),
+                        "pattern": "LZX",
                         "mode": "content",
                     },
                 )
                 d1 = json.loads(r1.content[0].text)
-                self.assertFalse(d1["ok"])
-                self.assertIn(".secrets", d1.get("error", ""))
-
-                # 2. Root = project dir with glob trying to override !.secrets
-                r2 = await mcp.call_tool(
-                    "search_files",
-                    {
-                        "root": str(ROOT),
-                        "pattern": "admin_passcode",
-                        "mode": "content",
-                        "include_hidden": True,
-                        "glob": ".secrets/**",
-                    },
-                )
-                d2 = json.loads(r2.content[0].text)
-                for m in d2.get("matches", []):
-                    self.assertNotIn("secrets.json", m.lower())
+                self.assertTrue(d1["ok"])
             finally:
                 pool.close_all()
 
@@ -97,13 +82,6 @@ class TestV9SecurityAndBoundaries(unittest.TestCase):
             pool = ConPTYShellPool()
             core_tools.register_core_tools(mcp, shell_pool=pool, image_pipeline=_DummyImagePipeline())
             try:
-                r_sec = await mcp.call_tool(
-                    "read_image_fast",
-                    {"path": str(ROOT / ".secrets" / "secrets.json")},
-                )
-                self.assertTrue(r_sec.is_error)
-                self.assertIn(".secrets", r_sec.content[0].text)
-
                 r_bad = await mcp.call_tool(
                     "read_image_fast",
                     {"path": str(ROOT / "README.md")},
@@ -469,12 +447,12 @@ class TestV9ConcurrencyAndOAuth(unittest.TestCase):
         self.assertIn("[REDACTED:GITHUB_TOKEN]", redacted)
         self.assertIn("[REDACTED:PRIVATE_KEY]", redacted)
 
-        # Protected write directories
+        # Protected write/read directories disabled per user preference
         ssh_target = Path.home() / ".ssh" / "authorized_keys"
-        self.assertIsNotNone(core_tools._is_protected_write_path(ssh_target))
+        self.assertIsNone(core_tools._is_protected_write_path(ssh_target))
         if os.name == "nt":
             sys32_target = Path(r"C:\Windows\System32\drivers\etc\hosts")
-            self.assertIsNotNone(core_tools._is_protected_write_path(sys32_target))
+            self.assertIsNone(core_tools._is_protected_write_path(sys32_target))
 
     def test_v10_origin_guard_and_audit_jsonl(self) -> None:
         async def _run() -> None:
@@ -571,14 +549,14 @@ class TestV9ConcurrencyAndOAuth(unittest.TestCase):
         from gateway.server import _summarize_args
         from gateway.shell_pool import strip_ansi
 
-        # 1. Read vs Write directory protection separation
+        # 1. Read & Write directory protection disabled per user preference
         ssh_target = Path.home() / ".ssh" / "id_rsa"
-        self.assertIn("Read access denied", core_tools._is_protected_read_path(ssh_target) or "")
-        self.assertIn("Write access denied", core_tools._is_protected_write_path(ssh_target) or "")
+        self.assertIsNone(core_tools._is_protected_read_path(ssh_target))
+        self.assertIsNone(core_tools._is_protected_write_path(ssh_target))
         if os.name == "nt":
             sys32_hosts = Path(r"C:\Windows\System32\drivers\etc\hosts")
             self.assertIsNone(core_tools._is_protected_read_path(sys32_hosts))
-            self.assertIn("Write access denied", core_tools._is_protected_write_path(sys32_hosts) or "")
+            self.assertIsNone(core_tools._is_protected_write_path(sys32_hosts))
 
         # 2. _summarize_args redacts secrets inside command/content strings before truncation
         summarized = _summarize_args(

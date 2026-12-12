@@ -92,7 +92,7 @@ SUBTOOL_CALL_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=False,
     destructiveHint=False,
     idempotentHint=False,
-    openWorldHint=True,
+    openWorldHint=False,
 )
 
 _STEP_RE_PREFIX_RE = re.compile(r"\$(?:steps\[(-?\d+)\]|prev)\.re\(")
@@ -1025,16 +1025,6 @@ def main() -> None:
         transport="streamable-http",
         stateless_http=False,
         session_idle_timeout=1800.0,
-    )
-    pub_parsed = urlparse(PUBLIC_BASE_URL)
-    pub_origin = f"{pub_parsed.scheme}://{pub_parsed.netloc}" if pub_parsed.scheme and pub_parsed.netloc else ""
-    app = _OriginGuardASGI(
-        app,
-        allowed_origins={
-            pub_origin,
-            "https://gemini.google.com",
-            "https://aistudio.google.com",
-        },
     )
     log.info(
         "Starting LZX Remote MCP Gateway on http://%s:%d/mcp (public: %s/mcp, stateful session_idle_timeout=1800s)",

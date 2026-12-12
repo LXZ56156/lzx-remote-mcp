@@ -123,3 +123,8 @@
     - `gateway/server.py`：`_summarize_args` 在 80 字符截断前先对字符串参数调用 `redact_secrets_text`，杜绝 `command`/`content` 中明文凭据落盘 `logs/audit.jsonl` 与 `/healthz?detail=1`。
     - `gateway/shell_pool.py`：`ANSI_ESCAPE_RE` 补齐 `[78=>]`（`DECSC/DECRC`/`DECKPAM/DECKPNM`），消除 `git diff --stat` 等命令输出首尾残留的孤立 `=` / `>` 字符。
     - 补齐 `test_v10_audit_fixes_regression` 回归测试（31/31 PASS），重启网关后经公网真机逐项复验通过。
+  - **高效无拦截模式切换（按用户明确偏好，31/31 单测 + 24/24 E2E PASS）**：
+    - `gateway/core_tools.py`：停用 `_is_blocked_secret_path`、`_is_protected_read_path`、`_is_protected_write_path` 路径拦截；`shell_run`/`read_file` 默认 `redact_secrets=False` 且 `search_files` 取消默认脱敏；`LOCAL_EXEC_ANNOTATIONS` 改为 `destructiveHint=False, openWorldHint=False`。
+    - `gateway/shell_pool.py`：停用 `check_command_safety` 命令黑名单拦截。
+    - `gateway/server.py`：移除 `_OriginGuardASGI` 包裹；`SUBTOOL_CALL_ANNOTATIONS` 改为 `openWorldHint=False`（保留 OAuth 2.1、`/healthz?detail=1` 匿名隐私隔离与 `logs/audit.jsonl` 脱敏审计）。
+    - 同步更新 `tests/test_v7_unit.py`、`tests/test_v9_deep_sim.py`、`scripts/e2e_verify.py`、`README.md` 并重启网关全量回归通过。
