@@ -6,10 +6,14 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 import shutil
+import ssl
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 from pathlib import Path
+from typing import Callable
 
 ROOT = Path(r"D:\projects\lzx-remote-mcp")
 if str(ROOT) not in sys.path:
@@ -18,25 +22,101 @@ if str(ROOT) not in sys.path:
 from gateway.win_job import assign_process_to_job, create_kill_on_close_job
 
 LOG_DIR = ROOT / "logs"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 logger = logging.getLogger("lzx-tunnel")
 logger.setLevel(logging.INFO)
-handler = RotatingFileHandler(
-    LOG_DIR / "tunnel.log",
-    maxBytes=10 * 1024 * 1024,
-    backupCount=2,
-    encoding="utf-8",
-)
-handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
-logger.addHandler(handler)
+
+
+def _configure_logging() -> None:
+    if logger.handlers:
+        return
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(
+        LOG_DIR / "tunnel.log",
+        maxBytes=10 * 1024 * 1024,
+        backupCount=2,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logger.addHandler(handler)
+
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 TUNNEL_FORWARD_SPEC = "127.0.0.1:18080:127.0.0.1:8765"
 MUTEX_NAME = "Global\\LZX-RemoteMCP-Tunnel-Supervisor-Mutex"
 LOCAL_MUTEX_NAME = "Local\\LZX-RemoteMCP-Tunnel-Supervisor-Mutex"
 
+LOCAL_HEALTHZ_URL = os.environ.get("LZX_LOCAL_HEALTHZ_URL", "http://127.0.0.1:8765/healthz")
+PUBLIC_HEALTHZ_URL = os.environ.get("LZX_PUBLIC_HEALTHZ_URL", "https://38.175.199.237/healthz")
+WATCHDOG_INTERVAL_SEC = max(5.0, float(os.environ.get("LZX_TUNNEL_WATCHDOG_INTERVAL", "20")))
+WATCHDOG_GRACE_SEC = max(2.0, float(os.environ.get("LZX_TUNNEL_WATCHDOG_GRACE", "12")))
+WATCHDOG_PROBE_TIMEOUT_SEC = max(1.0, float(os.environ.get("LZX_TUNNEL_WATCHDOG_TIMEOUT", "5")))
+WATCHDOG_FAIL_THRESHOLD = max(1, int(os.environ.get("LZX_TUNNEL_WATCHDOG_FAILS", "2")))
+
 ERROR_ALREADY_EXISTS = 183
+
+
+def _probe_http_ok(url: str, *, timeout: float = WATCHDOG_PROBE_TIMEOUT_SEC) -> bool:
+    """Direct (no-proxy) HTTP(S) health probe returning True only on HTTP 200."""
+    try:
+        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+        if url.startswith("https://"):
+            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(url, headers={"User-Agent": "lzx-tunnel-watchdog/1.0"})
+        with opener.open(req, timeout=timeout) as resp:
+            return int(getattr(resp, "status", 0)) == 200
+    except Exception:
+        return False
+
+
+def _run_tunnel_watchdog(
+    proc: subprocess.Popen[str],
+    stop_event: threading.Event,
+    *,
+    local_probe: Callable[[], bool] | None = None,
+    public_probe: Callable[[], bool] | None = None,
+    grace_sec: float = WATCHDOG_GRACE_SEC,
+    interval_sec: float = WATCHDOG_INTERVAL_SEC,
+    fail_threshold: int = WATCHDOG_FAIL_THRESHOLD,
+) -> None:
+    """Detect half-open/stalled SSH tunnels where ssh.exe stays alive but 18080 stops forwarding."""
+    if stop_event.wait(grace_sec):
+        return
+    check_local = local_probe or (lambda: _probe_http_ok(LOCAL_HEALTHZ_URL, timeout=2.0))
+    check_public = public_probe or (lambda: _probe_http_ok(PUBLIC_HEALTHZ_URL, timeout=WATCHDOG_PROBE_TIMEOUT_SEC))
+    consecutive_fails = 0
+    while not stop_event.is_set() and proc.poll() is None:
+        if not check_local():
+            # Local gateway itself is restarting/down; do not blame or kill the tunnel.
+            consecutive_fails = 0
+            if stop_event.wait(interval_sec):
+                return
+            continue
+        if check_public():
+            consecutive_fails = 0
+            if stop_event.wait(interval_sec):
+                return
+            continue
+        consecutive_fails += 1
+        logger.warning(
+            "Watchdog public /healthz probe failed (%d/%d) while local gateway is healthy.",
+            consecutive_fails,
+            fail_threshold,
+        )
+        if consecutive_fails >= fail_threshold:
+            logger.warning(
+                "Active watchdog detected stalled tunnel (PID %s); killing ssh.exe to force reconnect.",
+                getattr(proc, "pid", "?"),
+            )
+            try:
+                proc.kill()
+            except Exception as exc:
+                logger.warning("Watchdog failed to kill ssh.exe: %s", exc)
+            return
+        # Fast confirmation re-probe before killing
+        if stop_event.wait(min(5.0, interval_sec)):
+            return
 
 
 def acquire_single_instance_mutex() -> int | None:
@@ -102,6 +182,7 @@ def main() -> None:
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+    _configure_logging()
     mutex_handle = acquire_single_instance_mutex()
     if mutex_handle is None:
         return
@@ -131,6 +212,8 @@ def main() -> None:
         port_forward_failed = False
         logger.info("Starting hidden OpenSSH reverse tunnel -> zgo-hk (127.0.0.1:18080 -> 127.0.0.1:8765)")
         proc: subprocess.Popen[str] | None = None
+        watchdog_stop = threading.Event()
+        watchdog_thread: threading.Thread | None = None
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -143,6 +226,13 @@ def main() -> None:
                 creationflags=CREATE_NO_WINDOW,
             )
             assign_process_to_job(job_handle, proc, logger=logger)
+            watchdog_thread = threading.Thread(
+                target=_run_tunnel_watchdog,
+                args=(proc, watchdog_stop),
+                daemon=True,
+                name="tunnel-watchdog",
+            )
+            watchdog_thread.start()
             assert proc.stdout is not None
             for line in proc.stdout:
                 line = line.strip()
@@ -155,6 +245,9 @@ def main() -> None:
             logger.error("Tunnel launch error: %s", exc)
             rc = -1
         finally:
+            watchdog_stop.set()
+            if watchdog_thread is not None:
+                watchdog_thread.join(timeout=1.5)
             if proc is not None:
                 if proc.poll() is None:
                     try:

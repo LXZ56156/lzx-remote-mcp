@@ -95,7 +95,11 @@ ERROR_SIGNAL_RE = re.compile(
     r"|^\s*E\s{2,}|^={3,}.*(FAILED|ERRORS|short test summary)"
     r"|\berror\s+TS\d+\b|:\d+:\d+:\s*(error|warning)\b|\bwarning:\s|\berror:\s)"
 )
-PASSED_NOISE_RE = re.compile(r"(?i)(^\s*(PASSED|ok\b|✓|✔|\.\s*$)|::.*PASSED\s*(\[\s*\d+%\])?$)")
+PASSED_NOISE_RE = re.compile(
+    r"(?i)(^\s*(PASSED|ok\b|✓|✔|\.\s*$)|::.*PASSED\s*(\[\s*\d+%\])?$"
+    r"|^test_\S+.*\.\.\.\s*ok\s*$"
+    r"|^Executing <Task\s+.*took\s+\d+\.\d+\s+seconds\s*$)"
+)
 PKG_NOISE_RE = re.compile(
     r"(?i)(^\s*(Downloading|Installing|Collecting|Using cached|Requirement already satisfied|Prepared|Resolved|Built|Fetching|Resolving|Unpacking|npm http|added \d+ packages)\b|[━█▓░]{4,})"
 )
@@ -477,7 +481,7 @@ class ConPTYShellPool:
         *,
         session: str = "default",
         cwd: str | None = None,
-        timeout_sec: float = 35.0,
+        timeout_sec: float = 15.0,
         reset: bool = False,
         interrupt: bool = False,
         close: bool = False,

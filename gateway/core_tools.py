@@ -1261,7 +1261,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         command: str,
         session: str = "default",
         cwd: str | None = None,
-        timeout_sec: float = 35.0,
+        timeout_sec: float = 15.0,
         reset: bool = False,
         interrupt: bool = False,
         close: bool = False,

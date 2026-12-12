@@ -957,6 +957,97 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(_result_is_logical_error(merged_ok))
 
+    def test_v11_tunnel_watchdog_default_timeout_and_unittest_compact(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        import inspect
+        import threading
+        from gateway.core_tools import register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.shell_pool import ConPTYShellPool, compact_command_output
+
+        # 1. Default shell_run / ConPTYShellPool.run timeout_sec is 15.0s (< Gemini 20s MCP deadline)
+        sig_pool = inspect.signature(ConPTYShellPool.run)
+        self.assertEqual(sig_pool.parameters["timeout_sec"].default, 15.0)
+        from fastmcp import FastMCP
+
+        mcp = FastMCP("ut-timeout-check")
+        pool = ConPTYShellPool()
+        pipe = ImagePipeline(public_base_url="https://example.test", upload_token="tok")
+        try:
+            register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+            tool_obj = asyncio.run(mcp.get_tool("shell_run"))
+            self.assertEqual(tool_obj.parameters["properties"]["timeout_sec"]["default"], 15.0)
+        finally:
+            asyncio.run(pipe.aclose())
+            pool.close_all()
+
+        # 2. compact_command_output folds unittest '... ok' & asyncio slow-task noise while preserving failures
+        lines = [f"test_case_{i:02d} (test_mod.TestCls.test_case_{i:02d}) ... ok" for i in range(30)]
+        lines.insert(5, "Executing <Task finished name='Task-9' coro=<foo()> result=None> took 0.204 seconds")
+        lines.append("FAILED: AssertionError: expected 1 != 2")
+        lines.append("Ran 30 tests in 1.234s")
+        compacted_text, truncated, compacted = compact_command_output(
+            "python -m unittest discover -s tests -v", "\n".join(lines), max_chars=16000
+        )
+        self.assertTrue(compacted)
+        self.assertFalse(truncated)
+        self.assertIn("folded", compacted_text)
+        self.assertIn("FAILED: AssertionError: expected 1 != 2", compacted_text)
+        self.assertIn("Ran 30 tests in 1.234s", compacted_text)
+
+        # 3. tunnel_supervisor._run_tunnel_watchdog kills stalled ssh.exe only when local gateway is healthy
+        ts_path = ROOT / "scripts" / "tunnel_supervisor.pyw"
+        loader = importlib.machinery.SourceFileLoader("tunnel_supervisor_ut", str(ts_path))
+        spec = importlib.util.spec_from_loader("tunnel_supervisor_ut", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.pid = 99999
+                self.killed = False
+
+            def poll(self):
+                return 1 if self.killed else None
+
+            def kill(self) -> None:
+                self.killed = True
+
+        # 3a. Local healthy + public stalled -> killed after 2 consecutive fails
+        p_stalled = _FakeProc()
+        stop_a = threading.Event()
+        mod._run_tunnel_watchdog(
+            p_stalled,
+            stop_a,
+            local_probe=lambda: True,
+            public_probe=lambda: False,
+            grace_sec=0.01,
+            interval_sec=0.02,
+            fail_threshold=2,
+        )
+        self.assertTrue(p_stalled.killed)
+
+        # 3b. Local gateway restarting (local_probe=False) -> must NOT kill tunnel
+        p_local_down = _FakeProc()
+        stop_b = threading.Event()
+        t_stop = threading.Timer(0.08, stop_b.set)
+        t_stop.start()
+        try:
+            mod._run_tunnel_watchdog(
+                p_local_down,
+                stop_b,
+                local_probe=lambda: False,
+                public_probe=lambda: False,
+                grace_sec=0.01,
+                interval_sec=0.02,
+                fail_threshold=2,
+            )
+        finally:
+            t_stop.cancel()
+        self.assertFalse(p_local_down.killed)
+
 
 if __name__ == "__main__":
     unittest.main()

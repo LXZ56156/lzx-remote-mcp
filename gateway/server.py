@@ -539,10 +539,36 @@ def build_gateway() -> FastMCP:
     recent_tool_calls: deque[dict[str, Any]] = deque(maxlen=100)
     subsystems_warmup_task: asyncio.Task[None] | None = None
     cua_keepalive_task: asyncio.Task[None] | None = None
+    cua_rewarm_task: asyncio.Task[None] | None = None
+
+    async def _rewarm_cua_background() -> None:
+        nonlocal cua_last_active_at
+        try:
+            t_r = time.perf_counter()
+            await sub_hub.call_tool("desktop_list_windows", {})
+            cua_last_active_at = time.monotonic()
+            log.info("codex-cua wakeup re-warmup completed in %.1f ms", (time.perf_counter() - t_r) * 1000)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            log.debug("codex-cua wakeup re-warmup skipped: %s", exc)
 
     def _touch_gateway_activity() -> None:
-        nonlocal last_gateway_activity_at
-        last_gateway_activity_at = time.monotonic()
+        nonlocal last_gateway_activity_at, cua_rewarm_task
+        now_m = time.monotonic()
+        last_gateway_activity_at = now_m
+        if (
+            cua_mounted
+            and cua_warmed
+            and cua_last_active_at > 0
+            and (now_m - cua_last_active_at) > 480.0
+            and (cua_rewarm_task is None or cua_rewarm_task.done())
+        ):
+            try:
+                loop = asyncio.get_running_loop()
+                cua_rewarm_task = loop.create_task(_rewarm_cua_background(), name="codex-cua-wakeup-rewarm")
+            except RuntimeError:
+                pass
 
     @asynccontextmanager
     async def gateway_lifespan(_server: FastMCP):
@@ -620,6 +646,8 @@ def build_gateway() -> FastMCP:
                 subsystems_warmup_task.cancel()
             if cua_keepalive_task is not None and not cua_keepalive_task.done():
                 cua_keepalive_task.cancel()
+            if cua_rewarm_task is not None and not cua_rewarm_task.done():
+                cua_rewarm_task.cancel()
             shell_pool.close_all()
             if serena_manager is not None:
                 await serena_manager.shutdown()
