@@ -541,11 +541,19 @@ class ConPTYShellPool:
                 }
 
             if raw_stdin:
-                # Enforce safety guardrails if no active foreground command is running (raw PowerShell prompt)
-                if command and sess.active_token is None:
-                    blocked = check_command_safety(command)
-                    if blocked:
-                        return {"ok": False, "session": session, "error": blocked}
+                if sess.active_token is None:
+                    return {
+                        "ok": False,
+                        "session": session,
+                        "raw_stdin": True,
+                        "running": False,
+                        "cwd": sess.cwd,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        "error": (
+                            f"No active foreground command in session '{session}' to receive raw_stdin. "
+                            f"Call shell_run(command=..., session='{session}') without raw_stdin=True to run PowerShell commands."
+                        ),
+                    }
                 # Write raw stdin directly to an interactive process (python -i, gdb, ssh, y/n prompts)
                 sess.proc.write(command + "\r\n")
                 wait_window = min(timeout_sec, 30.0)
@@ -684,10 +692,24 @@ class ConPTYShellPool:
                     partial_raw = after_s[sess.active_polled_clean_offset:].strip()
                     sess.active_polled_clean_offset = len(after_s)
                     out_text, truncated = truncate_output(partial_raw, max_output_chars)
+                    if sess._closed or not sess.proc.isalive():
+                        sess.clear_active()
+                        return {
+                            "ok": False,
+                            "session": session,
+                            "running": False,
+                            "exited": True,
+                            "incremental": True,
+                            "cwd": sess.cwd,
+                            "truncated": truncated,
+                            "output": out_text,
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                            "hint": f"Shell session '{session}' exited or was closed during execution. Next call will automatically spawn a fresh session.",
+                        }
                     return {
                         "ok": True,
                         "session": session,
-                        "running": sess.proc.isalive(),
+                        "running": True,
                         "incremental": True,
                         "cwd": sess.cwd,
                         "truncated": truncated,

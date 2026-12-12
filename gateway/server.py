@@ -797,7 +797,12 @@ def build_gateway() -> FastMCP:
         last_gateway_activity_at = time.monotonic()
         _, tool_map = await get_subtools_cached(refresh=False)
 
-        if steps:
+        if steps is not None:
+            if len(steps) == 0:
+                return ToolResult(
+                    content=[TextContent(type="text", text="Pipeline 'steps' must be a non-empty list.")],
+                    is_error=True,
+                )
             if len(steps) > 15:
                 return ToolResult(
                     content=[TextContent(type="text", text="Pipeline exceeds maximum 15 steps.")],

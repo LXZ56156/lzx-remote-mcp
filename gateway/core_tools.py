@@ -1143,10 +1143,12 @@ def _apply_crop(img: Image.Image, crop: list[int] | None) -> tuple[Image.Image |
     if w <= 0 or h <= 0:
         return None, "crop width and height must be positive."
     img_w, img_h = img.size
-    left = max(0, min(x, img_w - 1))
-    top = max(0, min(y, img_h - 1))
-    right = max(left + 1, min(x + w, img_w))
-    bottom = max(top + 1, min(y + h, img_h))
+    if x >= img_w or y >= img_h or (x + w) <= 0 or (y + h) <= 0:
+        return None, f"crop [{x}, {y}, {w}, {h}] is outside image bounds ({img_w}x{img_h})."
+    left = max(0, x)
+    top = max(0, y)
+    right = min(x + w, img_w)
+    bottom = min(y + h, img_h)
     return img.crop((left, top, right, bottom)), None
 
 
@@ -1262,7 +1264,11 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
 
         start_line = max(1, start_line)
         if file_size > _STREAMING_FILE_THRESHOLD:
-            with p.open("r", encoding="utf-8-sig", errors="replace") as f:
+            with p.open("rb") as f_head:
+                head = f_head.read(4)
+            enc, _bom = _detect_text_encoding(head)
+            stream_enc = "utf-8-sig" if enc == "utf-8" else ("utf-16" if enc in ("utf-16-le", "utf-16-be") else enc)
+            with p.open("r", encoding=stream_enc, errors="replace") as f:
                 raw_slice = list(itertools.islice(f, start_line - 1, start_line - 1 + max_lines + 1))
             has_more = len(raw_slice) > max_lines
             chunk = [ln.rstrip("\r\n") for ln in raw_slice[:max_lines]]
@@ -1522,8 +1528,8 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 if dst_prot_err:
                     return {"ok": False, "path": str(dst_path), "error": dst_prot_err}, False
                 dst_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(p), str(dst_path))
-                dst_key = str(dst_path.resolve(strict=False))
+                actual_dst = Path(shutil.move(str(p), str(dst_path)))
+                dst_key = str(actual_dst.resolve(strict=False))
                 with _STATE_LOCK:
                     old_obs = _OBSERVED_FILES.pop(resolved_key, None)
                     if old_obs is not None:
@@ -1533,7 +1539,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                     old_undo = _UNDO_HISTORY.pop(resolved_key, None)
                     if old_undo is not None:
                         _UNDO_HISTORY[dst_key] = old_undo
-                return {"ok": True, "mode": "move", "source": str(p), "destination": str(dst_path)}, False
+                return {"ok": True, "mode": "move", "source": str(p), "destination": str(actual_dst)}, False
 
             if mode == "undo":
                 has_undo, prev_bytes, remaining = _pop_undo(resolved_key)

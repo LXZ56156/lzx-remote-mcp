@@ -363,6 +363,116 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             await dummy_pipe.aclose()
             dummy_pool.close_all()
 
+    async def test_audit_six_fixes(self) -> None:
+        import base64
+        import io
+        import re
+        from types import SimpleNamespace
+        from fastmcp import FastMCP
+        from fastmcp.tools import ToolResult
+        from mcp.types import ImageContent, TextContent
+        from PIL import Image
+        from gateway.core_tools import _apply_crop, register_core_tools
+        from gateway.image_middleware import ImageOptimizationMiddleware, ImagePipeline
+        from gateway.shell_pool import ConPTYShellPool
+
+        # 1. ImageOptimizationMiddleware merges multiple TextContent blocks after ImageContent
+        img = Image.new("RGB", (64, 64), color=(10, 20, 30))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64_png = base64.b64encode(buf.getvalue()).decode("ascii")
+        pipe = ImagePipeline(public_base_url="https://example.invalid", upload_token="")
+
+        async def _fake_upload(_webp: bytes):
+            return "https://example.invalid/i/test.webp", 1.0
+
+        pipe.upload_webp = _fake_upload  # type: ignore[method-assign]
+        mw = ImageOptimizationMiddleware(pipe)
+        fake_ctx = SimpleNamespace(message=SimpleNamespace(name="call_subtool"))
+
+        async def _fake_next(_ctx):
+            return ToolResult(
+                content=[
+                    TextContent(type="text", text='{"ok": true, "mode": "pipeline", "steps_executed": 4}'),
+                    ImageContent(type="image", data=b64_png, mimeType="image/png"),
+                ]
+            )
+
+        res_mw = await mw.on_call_tool(fake_ctx, _fake_next)
+        self.assertEqual(len(res_mw.content), 2)
+        self.assertIsInstance(res_mw.content[0], ImageContent)
+        self.assertIsInstance(res_mw.content[1], TextContent)
+        self.assertIn('"mode": "pipeline"', res_mw.content[1].text)
+        self.assertIn("https://example.invalid/i/test.webp", res_mw.content[1].text)
+
+        # 2. _apply_crop rejects completely out-of-bounds regions instead of clamping to 1x1
+        cropped, err = _apply_crop(img, [999, 999, 10, 10])
+        self.assertIsNone(cropped)
+        self.assertIsNotNone(err)
+        self.assertIn("outside image bounds", err)
+        cropped2, err2 = _apply_crop(img, [-50, -50, 20, 20])
+        self.assertIsNone(cropped2)
+        self.assertIn("outside image bounds", err2 or "")
+
+        # 3 & 4 & 5. move into existing dir migrates undo/destination; streaming UTF-16 >1MB; idle raw_stdin & dead poll
+        mcp = FastMCP("ut_six_fixes")
+        pool = ConPTYShellPool()
+        register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+        try:
+            with tempfile.TemporaryDirectory(prefix="lzx_ut_six_") as td:
+                root = Path(td)
+                sub = root / "target_dir"
+                sub.mkdir()
+                src_f = root / "note.txt"
+                await mcp.call_tool("write_or_edit_file", {"path": str(src_f), "mode": "write", "content": "v1\n", "verify": False})
+                await mcp.call_tool("write_or_edit_file", {"path": str(src_f), "mode": "edit", "old_text": "v1", "new_text": "v2", "verify": False})
+                r_mv = await mcp.call_tool("write_or_edit_file", {"path": str(src_f), "mode": "move", "destination": str(sub), "verify": False})
+                d_mv = json.loads(r_mv.content[0].text)
+                self.assertTrue(d_mv["ok"], d_mv)
+                expected_dst = sub / "note.txt"
+                self.assertEqual(Path(d_mv["destination"]).resolve(), expected_dst.resolve())
+                r_undo = await mcp.call_tool("write_or_edit_file", {"path": str(expected_dst), "mode": "undo", "verify": False})
+                self.assertTrue(json.loads(r_undo.content[0].text)["ok"])
+                self.assertEqual(expected_dst.read_text(encoding="utf-8"), "v1\n")
+
+                # Streaming UTF-16 LE BOM >1MB
+                big_u16 = root / "big_utf16.txt"
+                chunk_line = "中文行-0123456789\n"
+                big_u16.write_bytes(b"\xff\xfe" + (chunk_line * 40000).encode("utf-16-le"))
+                r_big = await mcp.call_tool("read_file", {"path": str(big_u16), "start_line": 1, "max_lines": 3})
+                d_big = json.loads(r_big.content[0].text)
+                self.assertTrue(d_big["ok"], d_big)
+                self.assertTrue(d_big.get("streaming"))
+                self.assertIn("1: 中文行-0123456789", d_big["content"])
+
+            # Idle raw_stdin must be rejected cleanly
+            r_idle_raw = await pool.run("hello", session="ut_six_idle_raw", raw_stdin=True, timeout_sec=3.0)
+            self.assertFalse(r_idle_raw["ok"], r_idle_raw)
+            self.assertFalse(r_idle_raw.get("running", True))
+            self.assertIn("No active foreground command", r_idle_raw.get("error", ""))
+
+            # Poll when underlying shell process exits mid-poll returns ok=False, exited=True and clears active_token
+            sess = await pool.get_or_create("ut_six_dead_poll")
+            sess.active_token = "deadtok"
+            sess.active_start_marker = "__LZX_START_deadtok__"
+            sess.active_end_re = re.compile(r"__LZX_END_deadtok__:(-?\d*):(\d+):(.*?):__LZX_EOL_deadtok__", re.DOTALL)
+
+            async def _kill_soon() -> None:
+                await asyncio.sleep(0.15)
+                sess.proc.close(force=True)
+
+            killer = asyncio.create_task(_kill_soon())
+            try:
+                r_dead = await pool.run("", session="ut_six_dead_poll", timeout_sec=2.0)
+            finally:
+                await killer
+            self.assertFalse(r_dead["ok"], r_dead)
+            self.assertTrue(r_dead.get("exited"))
+            self.assertIsNone(sess.active_token)
+        finally:
+            await pipe.aclose()
+            pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

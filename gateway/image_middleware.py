@@ -232,5 +232,11 @@ class ImageOptimizationMiddleware(Middleware):
             new_blocks.append(block)
 
         if changed:
-            result.content = new_blocks
+            # Merge all TextContent blocks into a single block after non-text blocks
+            # so MCP clients (such as Gemini Web) never drop earlier pipeline/a11y text.
+            non_text_blocks = [b for b in new_blocks if not isinstance(b, TextContent)]
+            text_parts = [b.text for b in new_blocks if isinstance(b, TextContent) and b.text]
+            if text_parts:
+                non_text_blocks.append(TextContent(type="text", text="\n".join(text_parts)))
+            result.content = non_text_blocks
         return result

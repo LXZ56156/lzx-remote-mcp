@@ -146,3 +146,10 @@
   - **深度真机体检 `search_files` 与 `move` 4 项修复（35/35 单测 + 重启实机复验 PASS）**：
     - `gateway/core_tools.py`：`search_files` 在 `rg`/`fd` 的 `pattern` 前统一补齐 `--` 分隔符（修复 `-` 开头字面量被误解析为选项）；`fd` 分支改为 `ok: rc == 0`（修复正则语法错误误报 `ok: true`），对 `mode="files"` 下 `*` 开头 `pattern` 自动切 `--glob` 并以 `max_results + 1` 精确判断 `truncated`；`rg` 开启 `context_lines > 0` 时 `count` 改为统计真实命中行并附带 `line_count`；`write_or_edit_file` `mode="move"` 修复异常路径返回二元组并在移动后迁移/清理 `_OBSERVED_FILES` 与 `_UNDO_HISTORY`。
     - `tests/test_v8_unit.py`：新增 `test_audit_search_and_move_fixes` 回归测试（**35/35 PASS**）。
+
+  - **深度全链路真机体检 6 项修复（36/36 单测 + 24/24 E2E + 重启实机复验 PASS）**：
+    - `gateway/image_middleware.py`：压缩图片后将所有 `TextContent` 合并为单个块置于 `ImageContent` 之后，彻底修复含截图的 `call_subtool` 管线与图文混合子工具在 Gemini 端丢失前置 JSON/无障碍文本的问题。
+    - `gateway/shell_pool.py`：`raw_stdin=True` 在空闲会话（`active_token is None`）下直接报错拒绝，杜绝误写裸 PowerShell 提示符与误报 `running: true`；`command=""` 轮询期间若底层进程退出，统一清理 `active_token` 并返回 `ok: false, exited: true`。
+    - `gateway/core_tools.py`：`mode="move"` 捕获 `shutil.move` 实际落盘路径，修复目标为已存在目录时返回路径与 CAS/Undo 键错位；`_apply_crop` 拒绝完全越界区域不再静默钳制为 `1x1`；`read_file` >1 MB 流式读取支持 UTF-16 BOM 探测。
+    - `gateway/server.py`：`call_subtool(steps=[])` 空列表返回明确错误 `Pipeline 'steps' must be a non-empty list.`。
+    - `tests/test_v8_unit.py`：新增 `test_audit_six_fixes` 全量回归覆盖（**36/36 PASS**）。
