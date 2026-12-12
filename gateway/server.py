@@ -816,6 +816,20 @@ def build_gateway() -> FastMCP:
             success_count = 0
 
             for idx, step in enumerate(steps):
+                if not isinstance(step, dict):
+                    any_error = True
+                    step_outputs.append({"text": "", "json": None})
+                    step_summaries.append(
+                        {
+                            "step": idx + 1,
+                            "tool_name": "",
+                            "ok": False,
+                            "error": f"Step {idx + 1} must be a JSON object (got {type(step).__name__}).",
+                        }
+                    )
+                    if stop_on_error:
+                        break
+                    continue
                 if "sleep_ms" in step and not (step.get("tool_name") or step.get("name")):
                     t_step = time.perf_counter()
                     try:

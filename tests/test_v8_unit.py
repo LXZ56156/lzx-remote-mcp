@@ -599,6 +599,101 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             await pipe.aclose()
             pool.close_all()
 
+    async def test_audit_three_edge_fixes(self) -> None:
+        import re
+        from fastmcp import FastMCP
+        from gateway import core_tools
+        from gateway.core_tools import get_core_tools_stats, register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.server import build_gateway
+        from gateway.shell_pool import ConPTYShellPool
+
+        pool = ConPTYShellPool()
+        pipe = ImagePipeline(public_base_url="https://example.test", upload_token="tok")
+        mcp = FastMCP(name="ut-three-edge-fixes")
+        register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+        try:
+            with tempfile.TemporaryDirectory(prefix="lzx_ut_three_") as td:
+                root = Path(td)
+                # 1a. mode='move' overwriting dst with existing undo reclaims _UNDO_TOTAL_BYTES and clears stale undo
+                dst_f = root / "dst.txt"
+                dst_f.write_text("original_dst_payload_1234567890\n", encoding="utf-8")
+                await mcp.call_tool(
+                    "write_or_edit_file",
+                    {"path": str(dst_f), "mode": "edit", "old_text": "original_dst_payload_1234567890", "new_text": "edited_dst"},
+                )
+                before_bytes = get_core_tools_stats()["undo_buffer_bytes"]
+                self.assertGreater(before_bytes, 0)
+
+                src_f = root / "src_untracked.txt"
+                src_f.write_text("brand_new_src\n", encoding="utf-8")
+                r_mv = await mcp.call_tool(
+                    "write_or_edit_file",
+                    {"path": str(src_f), "mode": "move", "destination": str(dst_f)},
+                )
+                d_mv = json.loads(r_mv.content[0].text)
+                self.assertTrue(d_mv["ok"], d_mv)
+                after_bytes = get_core_tools_stats()["undo_buffer_bytes"]
+                self.assertLess(after_bytes, before_bytes)
+
+                # Undo on dst_f should fail cleanly (stale undo from old dst_f was cleared)
+                r_undo = await mcp.call_tool("write_or_edit_file", {"path": str(dst_f), "mode": "undo"})
+                d_undo = json.loads(r_undo.content[0].text)
+                self.assertFalse(d_undo["ok"], d_undo)
+
+                # 1b. mode='move' with undo on both src and dst reclaims overwritten dst bytes
+                dst2 = root / "dst2.txt"
+                dst2.write_text("B" * 200 + "\n", encoding="utf-8")
+                await mcp.call_tool("write_or_edit_file", {"path": str(dst2), "mode": "write", "content": "dst2_v2\n"})
+                src2 = root / "src2.txt"
+                src2.write_text("A" * 50 + "\n", encoding="utf-8")
+                await mcp.call_tool("write_or_edit_file", {"path": str(src2), "mode": "write", "content": "src2_v2\n"})
+                bytes_before_mv2 = get_core_tools_stats()["undo_buffer_bytes"]
+                await mcp.call_tool("write_or_edit_file", {"path": str(src2), "mode": "move", "destination": str(dst2)})
+                bytes_after_mv2 = get_core_tools_stats()["undo_buffer_bytes"]
+                self.assertLess(bytes_after_mv2, bytes_before_mv2)
+                # Verify exact accounting matches actual _UNDO_HISTORY contents
+                with core_tools._STATE_LOCK:
+                    actual_total = sum(
+                        len(b) for dq in core_tools._UNDO_HISTORY.values() for b in dq if b is not None
+                    )
+                    self.assertEqual(core_tools._UNDO_TOTAL_BYTES, actual_total)
+
+            # 2. call_subtool(steps=...) with non-dict element returns structured error instead of AttributeError
+            gw = build_gateway()
+            call_subtool_obj = await gw.get_tool("call_subtool")
+            r_bad_step = await call_subtool_obj.fn(
+                steps=["not_a_dict"], stop_on_error=True
+            )
+            self.assertTrue(r_bad_step.is_error)
+            d_bad_step = json.loads(r_bad_step.content[0].text)
+            self.assertFalse(d_bad_step["ok"])
+            self.assertIn("JSON object", d_bad_step["results"][0]["error"])
+
+            # 3. command='' poll interrupted mid-wait drains trailing output and clears active_token
+            sess_pi = await pool.get_or_create("ut_poll_int_drain")
+            sess_pi.active_token = "pollint"
+            sess_pi.active_start_marker = "__LZX_START_pollint__"
+            sess_pi.active_end_re = re.compile(r"__LZX_END_pollint__:(-?\d*):(\d+):(.*?):__LZX_EOL_pollint__", re.DOTALL)
+            sess_pi.append_active_captured("__LZX_START_pollint__\nbefore_interrupt_line\n")
+
+            async def _int_soon() -> None:
+                await asyncio.sleep(0.08)
+                sess_pi._interrupted_event.set()
+
+            t_pi = asyncio.create_task(_int_soon())
+            try:
+                r_pi = await pool.run("", session="ut_poll_int_drain", timeout_sec=2.0)
+            finally:
+                await t_pi
+            self.assertFalse(r_pi["ok"], r_pi)
+            self.assertTrue(r_pi.get("interrupted"))
+            self.assertIn("before_interrupt_line", r_pi.get("output", ""))
+            self.assertIsNone(sess_pi.active_token)
+        finally:
+            await pipe.aclose()
+            pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

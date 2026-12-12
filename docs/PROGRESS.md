@@ -157,3 +157,9 @@
     - `gateway/core_tools.py`：新增 `_read_text_auto_encoding` 与 `_match_glob_pattern`，修复 `_tail_lines_from_file`（≤512 KB 与 >512 KB 分块均支持 UTF-16 LE/BE BOM 与 2 字节码元边界对齐）、`_extract_code_outline`（支持 UTF-16 代码/文档大纲提取）、`_sync_syntax_verify`（支持 UTF-16 `.py`/`.json`/`.toml`/`.yaml` 语法校验不误报）；`search_files(mode="files")` 支持单文件 `root` 直出匹配，且 `post_glob` / Python 回退改用 `fnmatchcase` 严格遵循 `ignore_case`。
     - `gateway/shell_pool.py`：`raw_stdin=True` 等待期间若底层进程退出或收到 `interrupt=True`，同步清理 `active_token` 并准确返回 `ok: false, exited: true` / `interrupted: true`。
     - `tests/test_v8_unit.py`：新增 `test_audit_five_utf16_raw_stdin_search_fixes` 全量回归覆盖（**37/37 PASS**）。
+
+  - **深度真机体检 3 项边界修复（38/38 单测 + 24/24 E2E + 重启复验 PASS）**：
+    - `gateway/core_tools.py`：新增 `_migrate_undo_key_locked` 在 `mode="move"` 覆盖目标文件时同步扣除被覆写目标的 `_UNDO_TOTAL_BYTES` 并清理陈旧 undo 栈，杜绝内存预算记账偏移与陈旧回滚残留。
+    - `gateway/server.py`：`call_subtool(steps=...)` 循环入口增加 `isinstance(step, dict)` 防御校验，非对象元素返回结构化步骤错误而非未捕获 `AttributeError`。
+    - `gateway/shell_pool.py`：`command=""` 轮询分支响应并发 `interrupt=True` 时与主循环对齐，等待 0.20s 排空尾段缓冲、剥离内部哨兵并同步 `cwd`。
+    - `tests/test_v8_unit.py`：新增 `test_audit_three_edge_fixes` 回归覆盖上述 3 项（**38/38 PASS**）。

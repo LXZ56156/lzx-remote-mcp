@@ -658,8 +658,23 @@ class ConPTYShellPool:
                         if sess._closed or not sess.proc.isalive():
                             break
                         if sess._interrupted_event.is_set():
+                            await asyncio.sleep(0.20)
+                            trailing = sess.drain_buffer()
+                            if trailing:
+                                sess.append_active_captured(trailing)
+                            after_int = sess.get_active_after_start()
+                            m_int = sess.active_end_re.search(after_int)
+                            if m_int:
+                                after_int = after_int[:m_int.start()]
+                            partial_int_raw, parsed_cwd = _strip_internal_sentinels(
+                                after_int[sess.active_polled_clean_offset:]
+                            )
+                            if parsed_cwd:
+                                sess.cwd = parsed_cwd
+                            partial_int, truncated_int = truncate_output(partial_int_raw.strip(), max_output_chars)
                             sess._interrupted_event.clear()
                             sess.clear_active()
+                            sess.last_used = time.time()
                             return {
                                 "ok": False,
                                 "session": session,
@@ -667,8 +682,8 @@ class ConPTYShellPool:
                                 "running": False,
                                 "cwd": sess.cwd,
                                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
-                                "truncated": False,
-                                "output": "",
+                                "truncated": truncated_int,
+                                "output": partial_int,
                             }
                         chunk = sess.drain_buffer()
                         if chunk:

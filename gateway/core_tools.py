@@ -217,6 +217,22 @@ def _pop_undo(key: str) -> tuple[bool, bytes | None, int]:
         return True, data, remaining
 
 
+def _migrate_undo_key_locked(src_key: str, dst_key: str) -> None:
+    """Move undo history from src_key to dst_key while keeping _UNDO_TOTAL_BYTES accurate.
+    Caller must hold _STATE_LOCK."""
+    global _UNDO_TOTAL_BYTES
+    if src_key == dst_key:
+        return
+    old_src = _UNDO_HISTORY.pop(src_key, None)
+    evicted_dst = _UNDO_HISTORY.pop(dst_key, None)
+    if evicted_dst is not None:
+        evicted_bytes = sum(len(b) for b in evicted_dst if b is not None)
+        _UNDO_TOTAL_BYTES = max(0, _UNDO_TOTAL_BYTES - evicted_bytes)
+    if old_src is not None:
+        _UNDO_HISTORY[dst_key] = old_src
+        _UNDO_HISTORY.move_to_end(dst_key)
+
+
 def _file_fingerprint(path: Path, raw_bytes: bytes | None = None) -> tuple[int, str]:
     st = path.stat()
     data = raw_bytes if raw_bytes is not None else path.read_bytes()
@@ -1562,9 +1578,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                         _OBSERVED_FILES[dst_key] = old_obs
                     else:
                         _OBSERVED_FILES.pop(dst_key, None)
-                    old_undo = _UNDO_HISTORY.pop(resolved_key, None)
-                    if old_undo is not None:
-                        _UNDO_HISTORY[dst_key] = old_undo
+                    _migrate_undo_key_locked(resolved_key, dst_key)
                 return {"ok": True, "mode": "move", "source": str(p), "destination": str(actual_dst)}, False
 
             if mode == "undo":
