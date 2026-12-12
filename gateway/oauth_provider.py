@@ -294,9 +294,10 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
 
         def _insert() -> None:
             with self._conn() as conn:
+                conn.execute("DELETE FROM oauth_access_tokens WHERE expires_at <= ?", (now,))
                 conn.execute(
                     "INSERT INTO oauth_access_tokens (token, client_id, scopes_json, expires_at, resource) VALUES (?, ?, ?, ?, ?)",
-                    (new_access, client.client_id, json.dumps(effective_scopes), expires_at, None),
+                    (new_access, client.client_id, json.dumps(effective_scopes), expires_at, getattr(refresh_token, "resource", None)),
                 )
 
         await asyncio.to_thread(_insert)
@@ -375,8 +376,14 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
 
     def _is_rate_limited(self, ip: str, now: float) -> bool:
         window = 600.0
-        attempts = [t for t in self._failed_consent_attempts.get(ip, []) if now - t < window]
-        self._failed_consent_attempts[ip] = attempts
+        raw = self._failed_consent_attempts.get(ip)
+        if not raw:
+            return False
+        attempts = [t for t in raw if now - t < window]
+        if attempts:
+            self._failed_consent_attempts[ip] = attempts
+        else:
+            self._failed_consent_attempts.pop(ip, None)
         return len(attempts) >= 5
 
     def _record_failed_attempt(self, ip: str, now: float) -> int:
@@ -438,15 +445,20 @@ class PersistentNonRotatingOAuthProvider(OAuthProvider):
 
         code = f"lzx_ac_{secrets.token_urlsafe(32)}"
 
-        def _issue_code() -> None:
+        def _issue_code() -> bool:
             with self._conn() as conn:
-                conn.execute("DELETE FROM oauth_pending WHERE req_id = ?", (req_id,))
+                cur = conn.execute("DELETE FROM oauth_pending WHERE req_id = ?", (req_id,))
+                if cur.rowcount != 1:
+                    return False
                 conn.execute(
                     "INSERT INTO oauth_codes (code, client_id, payload_json, expires_at) VALUES (?, ?, ?, ?)",
                     (code, pending["client_id"], pending["params_json"], time.time() + AUTH_CODE_TTL_SECONDS),
                 )
+                return True
 
-        await asyncio.to_thread(_issue_code)
+        issued = await asyncio.to_thread(_issue_code)
+        if not issued:
+            return HTMLResponse("<h3>Authorization request already consumed or expired.</h3>", status_code=400)
         redirect_url = construct_redirect_uri(
             params["redirect_uri"], code=code, state=params.get("state")
         )

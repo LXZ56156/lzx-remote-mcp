@@ -19,7 +19,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 from fastmcp.tools import ToolResult
 from mcp.types import TextContent, ToolAnnotations
 from PIL import Image, ImageGrab, ImageOps
@@ -45,6 +45,97 @@ _UNDO_TOTAL_BYTES = 0
 _STATE_LOCK = threading.Lock()
 _SECRETS_ROOT_RESOLVED = SECRETS_DIR.resolve(strict=False)
 
+_SECRET_REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "PRIVATE_KEY",
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    ),
+    ("GITHUB_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
+    ("AWS_ACCESS_KEY", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b")),
+    ("OPENAI_OR_ANTHROPIC_KEY", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{24,}\b")),
+    ("BEARER_TOKEN", re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]{28,}=*")),
+    (
+        "ENV_SECRET",
+        re.compile(
+            r"(?im)^(\s*(?:export\s+)?(?:ADMIN_PASSCODE|IMG_UPLOAD_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|"
+            r"GEMINI_API_KEY|GOOGLE_API_KEY|AWS_SECRET_ACCESS_KEY|GITHUB_TOKEN|STRIPE_SECRET_KEY|"
+            r"DATABASE_PASSWORD|JWT_SECRET|OAUTH_CLIENT_SECRET)\s*[:=]\s*['\"]?)([^\s'\"#]{8,})(['\"]?)"
+        ),
+    ),
+)
+
+_PROTECTED_READ_DIRS: tuple[Path, ...] = ((Path.home() / ".ssh").resolve(strict=False),)
+
+_PROTECTED_WRITE_DIRS: tuple[Path, ...] = tuple(
+    p.resolve(strict=False)
+    for p in (
+        Path.home() / ".ssh",
+        *(
+            (
+                Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32",
+                Path(os.environ.get("SystemRoot", r"C:\Windows")) / "SysWOW64",
+            )
+            if os.name == "nt"
+            else ()
+        ),
+    )
+)
+
+
+def redact_secrets_text(text: str) -> tuple[str, int]:
+    """Redact high-confidence credentials/private keys from tool outputs before sending to cloud LLM."""
+    if not text:
+        return text, 0
+    total = 0
+    out = text
+    for label, rx in _SECRET_REDACT_PATTERNS:
+        if label == "BEARER_TOKEN":
+            out, n = rx.subn(r"\1[REDACTED:BEARER_TOKEN]", out)
+        elif label == "ENV_SECRET":
+            out, n = rx.subn(r"\1[REDACTED:ENV_SECRET]\3", out)
+        else:
+            out, n = rx.subn(f"[REDACTED:{label}]", out)
+        total += n
+    return out, total
+
+
+def _is_protected_read_path(path: Path) -> str | None:
+    try:
+        cleaned = Path(_strip_win_extended_prefix(str(path)))
+        resolved = cleaned.resolve(strict=False)
+        resolved = Path(_strip_win_extended_prefix(str(resolved)))
+        for protected in _PROTECTED_READ_DIRS:
+            if os.name == "nt":
+                res_norm = os.path.normcase(str(resolved))
+                pro_norm = os.path.normcase(str(protected))
+                if res_norm == pro_norm or res_norm.startswith(pro_norm + os.sep):
+                    return f"Read access denied: '{protected}' is a protected credential directory."
+            elif resolved == protected or resolved.is_relative_to(protected):
+                return f"Read access denied: '{protected}' is a protected credential directory."
+    except Exception:
+        return None
+    return None
+
+
+def _is_protected_write_path(path: Path) -> str | None:
+    try:
+        cleaned = Path(_strip_win_extended_prefix(str(path)))
+        resolved = cleaned.resolve(strict=False)
+        resolved = Path(_strip_win_extended_prefix(str(resolved)))
+        for protected in _PROTECTED_WRITE_DIRS:
+            if os.name == "nt":
+                res_norm = os.path.normcase(str(resolved))
+                pro_norm = os.path.normcase(str(protected))
+                if res_norm == pro_norm or res_norm.startswith(pro_norm + os.sep):
+                    return f"Write access denied: '{protected}' is a protected system/credential directory."
+            elif resolved == protected or resolved.is_relative_to(protected):
+                return f"Write access denied: '{protected}' is a protected system/credential directory."
+    except Exception:
+        return None
+    return None
+
 
 def get_core_tools_stats() -> dict[str, Any]:
     with _STATE_LOCK:
@@ -55,9 +146,26 @@ def get_core_tools_stats() -> dict[str, Any]:
         }
 
 
+def _strip_win_extended_prefix(path_str: str) -> str:
+    s = path_str.replace("/", "\\") if os.name == "nt" else path_str
+    if os.name == "nt":
+        low = s.lower()
+        if low.startswith("\\\\?\\unc\\"):
+            return "\\\\" + s[8:]
+        if low.startswith("\\\\?\\"):
+            return s[4:]
+    return path_str
+
+
 def _is_blocked_secret_path(path: Path) -> bool:
     try:
-        resolved = path.resolve(strict=False)
+        cleaned = Path(_strip_win_extended_prefix(str(path)))
+        resolved = cleaned.resolve(strict=False)
+        resolved = Path(_strip_win_extended_prefix(str(resolved)))
+        if os.name == "nt":
+            res_norm = os.path.normcase(str(resolved))
+            sec_norm = os.path.normcase(str(_SECRETS_ROOT_RESOLVED))
+            return res_norm == sec_norm or res_norm.startswith(sec_norm + os.sep)
         return resolved == _SECRETS_ROOT_RESOLVED or resolved.is_relative_to(_SECRETS_ROOT_RESOLVED)
     except Exception:
         return False
@@ -181,22 +289,35 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
                 pass
 
 
-def _read_text_with_format(path: Path) -> tuple[str, str, bool, bytes]:
+def _detect_text_encoding(raw_bytes: bytes) -> tuple[str, bytes]:
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return "utf-8", b"\xef\xbb\xbf"
+    if raw_bytes.startswith(b"\xff\xfe"):
+        return "utf-16-le", b"\xff\xfe"
+    if raw_bytes.startswith(b"\xfe\xff"):
+        return "utf-16-be", b"\xfe\xff"
+    return "utf-8", b""
+
+
+def _read_text_with_format(path: Path) -> tuple[str, str, bytes, bytes, str]:
     raw_bytes = path.read_bytes()
-    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
-    payload = raw_bytes[3:] if has_bom else raw_bytes
-    text = payload.decode("utf-8", errors="replace")
+    enc, bom = _detect_text_encoding(raw_bytes)
+    payload = raw_bytes[len(bom) :] if bom else raw_bytes
+    text = payload.decode(enc, errors="replace")
     crlf_count = text.count("\r\n")
     lf_count = text.count("\n") - crlf_count
     eol = "\r\n" if crlf_count > lf_count else "\n"
-    return text.replace("\r\n", "\n"), eol, has_bom, raw_bytes
+    return text.replace("\r\n", "\n"), eol, bom, raw_bytes, enc
 
 
-def _write_text_with_format(path: Path, normalized_text: str, eol: str, has_bom: bool) -> bytes:
+def _write_text_with_format(
+    path: Path, normalized_text: str, eol: str, bom: bytes | bool, encoding: str = "utf-8"
+) -> bytes:
     out_text = normalized_text.replace("\r\n", "\n")
     if eol == "\r\n":
         out_text = out_text.replace("\n", "\r\n")
-    encoded = (b"\xef\xbb\xbf" if has_bom else b"") + out_text.encode("utf-8")
+    bom_bytes = b"\xef\xbb\xbf" if bom is True else (b"" if bom is False else bom)
+    encoded = bom_bytes + out_text.encode(encoding)
     _atomic_write_bytes(path, encoded)
     return encoded
 
@@ -293,6 +414,8 @@ def _apply_edit_waterfall(
     """
     src = old_text.replace("\r\n", "\n")
     dst = new_text.replace("\r\n", "\n")
+    if src == "":
+        return None, 0, "invalid", {"error": "old_text must be non-empty."}
 
     cnt = normalized_text.count(src)
     if cnt == 1 or (cnt > 1 and replace_all):
@@ -765,8 +888,9 @@ def _read_rich_document(
 
                 for r_idx, row in enumerate(ws.iter_rows(**iter_kwargs), start_row):
                     if r_idx > end_row_target:
+                        next_start = (start_line + row_limit) if (range_min_row is not None) else (end_row_target + 1)
                         rows_out.append(
-                            f"... (sheet rows paused at row {end_row_target}; pass start_line={end_row_target + 1} for next page)"
+                            f"... (sheet rows paused at row {end_row_target}; pass start_line={next_start} for next page)"
                         )
                         any_more = True
                         break
@@ -815,9 +939,36 @@ def _write_xlsx_range(
     except Exception as exc:
         return {"ok": False, "error": f"XLSX write requires JSON 2D array or {{sheet: [[...]]}} content: {exc}"}
 
-    resolved_key = str(path.resolve()) if path.exists() else str(path)
-    if path.exists() and path.is_file():
-        _push_undo(resolved_key, path.read_bytes())
+    selected_sheet: str | None = None
+    cell_range: str | None = None
+    start_col, start_row = 1, 1
+    if isinstance(parsed, dict):
+        for s_name, grid in parsed.items():
+            if not isinstance(grid, list):
+                return {"ok": False, "error": f"Sheet '{s_name}' value must be a 2D list."}
+    elif isinstance(parsed, list):
+        if sheet_spec:
+            if "!" in sheet_spec:
+                s_part, r_part = sheet_spec.split("!", 1)
+                selected_sheet = s_part.strip().strip("'\"")
+                cell_range = r_part.strip()
+            else:
+                selected_sheet = sheet_spec.strip().strip("'\"")
+        if cell_range:
+            try:
+                min_c, min_r, _max_c, _max_r = range_boundaries(cell_range)
+                start_col = int(min_c or 1)
+                start_row = int(min_r or 1)
+            except Exception as exc:
+                return {"ok": False, "error": f"Invalid cell range '{cell_range}': {exc}"}
+    else:
+        return {"ok": False, "error": "XLSX write content must be a JSON 2D array or {sheet: [[...]]} object."}
+
+    resolved_key = str(path.resolve(strict=False))
+    is_new_wb = not (path.exists() and path.is_file())
+    orig_xlsx_bytes: bytes | None = None
+    if not is_new_wb:
+        orig_xlsx_bytes = path.read_bytes()
         wb = openpyxl.load_workbook(str(path))
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -829,10 +980,16 @@ def _write_xlsx_range(
         total_rows = 0
 
         if isinstance(parsed, dict):
+            first_new_sheet_used = False
             for s_name, grid in parsed.items():
-                if not isinstance(grid, list):
-                    return {"ok": False, "error": f"Sheet '{s_name}' value must be a 2D list."}
-                ws = wb[s_name] if s_name in wb.sheetnames else wb.create_sheet(title=str(s_name))
+                if s_name in wb.sheetnames:
+                    ws = wb[s_name]
+                elif is_new_wb and not first_new_sheet_used and wb.sheetnames == ["Sheet"]:
+                    ws = wb.active
+                    ws.title = str(s_name)
+                    first_new_sheet_used = True
+                else:
+                    ws = wb.create_sheet(title=str(s_name))
                 for r_off, row in enumerate(grid, 1):
                     if not isinstance(row, list):
                         row = [row]
@@ -842,30 +999,18 @@ def _write_xlsx_range(
                     total_rows += 1
                 sheets_written.append(str(s_name))
             range_used = None
-        elif isinstance(parsed, list):
-            selected_sheet: str | None = None
-            cell_range: str | None = None
-            if sheet_spec:
-                if "!" in sheet_spec:
-                    s_part, r_part = sheet_spec.split("!", 1)
-                    selected_sheet = s_part.strip().strip("'\"")
-                    cell_range = r_part.strip()
-                else:
-                    selected_sheet = sheet_spec.strip().strip("'\"")
+        else:
             if selected_sheet:
-                ws = wb[selected_sheet] if selected_sheet in wb.sheetnames else wb.create_sheet(title=selected_sheet)
+                if selected_sheet in wb.sheetnames:
+                    ws = wb[selected_sheet]
+                elif is_new_wb and wb.sheetnames == ["Sheet"]:
+                    ws = wb.active
+                    ws.title = selected_sheet
+                else:
+                    ws = wb.create_sheet(title=selected_sheet)
             else:
                 ws = wb.active
                 selected_sheet = ws.title
-
-            start_col, start_row = 1, 1
-            if cell_range:
-                try:
-                    min_c, min_r, _max_c, _max_r = range_boundaries(cell_range)
-                    start_col = int(min_c or 1)
-                    start_row = int(min_r or 1)
-                except Exception as exc:
-                    return {"ok": False, "error": f"Invalid cell range '{cell_range}': {exc}"}
 
             for r_off, row in enumerate(parsed):
                 if not isinstance(row, list):
@@ -876,12 +1021,12 @@ def _write_xlsx_range(
                 total_rows += 1
             sheets_written.append(selected_sheet)
             range_used = cell_range
-        else:
-            return {"ok": False, "error": "XLSX write content must be a JSON 2D array or {sheet: [[...]]} object."}
 
         buf = io.BytesIO()
         wb.save(buf)
         data = buf.getvalue()
+        if orig_xlsx_bytes is not None:
+            _push_undo(resolved_key, orig_xlsx_bytes)
         _atomic_write_bytes(path, data)
         resolved_key = str(path.resolve())
         _record_observed(resolved_key, _file_fingerprint(path, data))
@@ -986,9 +1131,11 @@ async def _run_quick_verify(path: Path) -> dict[str, Any]:
                 try:
                     escaped = str(path).replace("'", "''")
                     ps_cmd = (
+                        f"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                        f"$OutputEncoding = [Console]::OutputEncoding; "
                         f"$errs = $null; "
                         f"[void][System.Management.Automation.Language.Parser]::ParseFile('{escaped}', [ref]$null, [ref]$errs); "
-                        f"if ($errs -and $errs.Count -gt 0) {{ $errs | ForEach-Object {{ [Console]::Error.WriteLine($_.ToString()) }}; exit 1 }}"
+                        f"if ($errs -and $errs.Count -gt 0) {{ $errs | ForEach-Object {{ [Console]::Out.WriteLine($_.ToString()) }}; exit 1 }}"
                     )
                     rc, out, err = await _run_subprocess_async(
                         [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
@@ -1068,6 +1215,8 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         raw_stdin: bool = False,
         max_output_chars: int = 16000,
         compact: bool = True,
+        redact_secrets: bool = True,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Run a PowerShell command in a persistent stateful Windows ConPTY session.
         Working directory, env vars, local variables, and venv persist across calls with the same session name.
@@ -1075,8 +1224,16 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         Pass command='' to poll output/completion of a still-running command, raw_stdin=True to feed raw input
         to an interactive REPL/prompt (e.g. python -i, gdb, ssh, y/n), interrupt=True to send Ctrl+C
         without losing cwd/venv, close=True to terminate and free the session without respawning,
-        reset=True to restart the session, or compact=False for verbatim raw output."""
-        return await shell_pool.run(
+        reset=True to restart the session, or compact=False for verbatim raw output.
+        High-confidence secrets/tokens in output are automatically redacted unless redact_secrets=False."""
+        async def _on_progress(progress: float, total: float, message: str) -> None:
+            if ctx is not None:
+                try:
+                    await ctx.report_progress(progress=progress, total=total, message=message)
+                except Exception:
+                    pass
+
+        res = await shell_pool.run(
             command=command,
             session=session,
             cwd=cwd,
@@ -1087,7 +1244,14 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             raw_stdin=raw_stdin,
             max_output_chars=max_output_chars,
             compact=compact,
+            on_progress=_on_progress if ctx is not None else None,
         )
+        if redact_secrets and isinstance(res.get("output"), str) and res["output"]:
+            redacted, n_red = redact_secrets_text(res["output"])
+            if n_red > 0:
+                res["output"] = redacted
+                res["redacted_secrets"] = n_red
+        return res
 
     def _sync_read_text_file(
         p: Path,
@@ -1149,10 +1313,18 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             }
 
         if raw_bytes is not None:
-            payload = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
-            text = payload.decode("utf-8", errors="replace")
+            enc, bom = _detect_text_encoding(raw_bytes)
+            payload = raw_bytes[len(bom) :] if bom else raw_bytes
+            text = payload.decode(enc, errors="replace")
         else:
-            text = p.read_text(encoding="utf-8-sig", errors="replace")
+            with p.open("rb") as f_head:
+                head = f_head.read(4)
+            enc, bom = _detect_text_encoding(head)
+            if enc == "utf-8":
+                text = p.read_text(encoding="utf-8-sig", errors="replace")
+            else:
+                raw_all = p.read_bytes()
+                text = raw_all[len(bom) :].decode(enc, errors="replace")
         lines = text.splitlines()
         total = len(lines)
         chunk = lines[start_line - 1 : start_line - 1 + max_lines]
@@ -1186,6 +1358,9 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 "path": str(p),
                 "error": "Access denied: .secrets directory is protected by LZX security policy.",
             }
+        prot_err = _is_protected_read_path(p)
+        if prot_err:
+            return {"ok": False, "path": str(p), "error": prot_err}
         exists, is_dir = await asyncio.to_thread(lambda: (p.exists(), p.is_dir()))
         if not exists:
             return {"ok": False, "path": str(p), "error": f"File not found: {p}"}
@@ -1214,31 +1389,34 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 "path": str(p),
                 "error": f"'{p.name}' is an image ({fsize/1024:.1f} KB). Call read_image_fast(path='{p}') for 100x faster WebP + short-URL viewing.",
             }
-        if ext in RICH_DOC_EXTENSIONS:
-            return await asyncio.to_thread(
-                _read_rich_document,
-                p,
-                max_chars,
-                start_line=start_line,
-                max_lines=max_lines,
-                sheet_spec=xlsx_anchor,
-            )
-        if await asyncio.to_thread(_is_probably_binary, p):
-            fsize = await asyncio.to_thread(lambda: p.stat().st_size)
-            return {
-                "ok": False,
-                "type": "binary",
-                "path": str(p),
-                "file_bytes": fsize,
-                "error": f"'{p.name}' appears to be a binary file ({fsize/1024:.1f} KB). Use shell_run to inspect binary files.",
-            }
-        if outline:
-            return await asyncio.to_thread(_extract_code_outline, p, max_chars)
+        try:
+            if ext in RICH_DOC_EXTENSIONS:
+                return await asyncio.to_thread(
+                    _read_rich_document,
+                    p,
+                    max_chars,
+                    start_line=start_line,
+                    max_lines=max_lines,
+                    sheet_spec=xlsx_anchor,
+                )
+            if await asyncio.to_thread(_is_probably_binary, p):
+                fsize = await asyncio.to_thread(lambda: p.stat().st_size)
+                return {
+                    "ok": False,
+                    "type": "binary",
+                    "path": str(p),
+                    "file_bytes": fsize,
+                    "error": f"'{p.name}' appears to be a binary file ({fsize/1024:.1f} KB). Use shell_run to inspect binary files.",
+                }
+            if outline:
+                return await asyncio.to_thread(_extract_code_outline, p, max_chars)
 
-        max_lines = max(1, min(max_lines, 1000))
-        return await asyncio.to_thread(
-            _sync_read_text_file, p, start_line=start_line, max_lines=max_lines, max_chars=max_chars
-        )
+            max_lines = max(1, min(max_lines, 1000))
+            return await asyncio.to_thread(
+                _sync_read_text_file, p, start_line=start_line, max_lines=max_lines, max_chars=max_chars
+            )
+        except Exception as exc:
+            return {"ok": False, "path": str(p), "error": f"Failed to read '{p.name}': {exc}"}
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def read_file(
@@ -1250,6 +1428,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         depth: int = 2,
         project_context: bool = True,
         outline: bool = False,
+        redact_secrets: bool = True,
     ) -> dict[str, Any]:
         """All-in-one local reader: text files (line numbers, pagination, streaming for >1MB files,
         start_line < 0 reverse tail), outline=True lightweight AST/regex code skeleton (<5ms without LSP,
@@ -1257,25 +1436,39 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         recursive directory trees (pass a directory path with depth=1..6; auto-skips
         .git/node_modules/.venv/__pycache__/.secrets and includes git status + recent commits + docs_present),
         and paginated rich document extraction (.pdf pages, .docx blocks, .xlsx rows or '#Sheet!A1:D50' ranges).
-        For images (.png/.jpg/.webp), call read_image_fast instead."""
+        For images (.png/.jpg/.webp), call read_image_fast instead.
+        High-confidence secrets/private keys are auto-redacted unless redact_secrets=False."""
+        def _maybe_redact_item(item_res: dict[str, Any]) -> dict[str, Any]:
+            if redact_secrets and isinstance(item_res.get("content"), str) and item_res["content"]:
+                redacted, n_red = redact_secrets_text(item_res["content"])
+                if n_red > 0:
+                    item_res["content"] = redacted
+                    item_res["redacted_secrets"] = n_red
+            return item_res
+
         if paths:
             capped_paths = paths[:20]
-            results = list(
-                await asyncio.gather(
-                    *(
-                        _read_single_path(
-                            item,
-                            start_line=start_line,
-                            max_lines=max_lines,
-                            max_chars=max_chars,
-                            depth=depth,
-                            project_context=project_context,
-                            outline=outline,
-                        )
-                        for item in capped_paths
+            raw_results = await asyncio.gather(
+                *(
+                    _read_single_path(
+                        item,
+                        start_line=start_line,
+                        max_lines=max_lines,
+                        max_chars=max_chars,
+                        depth=depth,
+                        project_context=project_context,
+                        outline=outline,
                     )
-                )
+                    for item in capped_paths
+                ),
+                return_exceptions=True,
             )
+            results: list[dict[str, Any]] = []
+            for item, res_item in zip(capped_paths, raw_results):
+                if isinstance(res_item, Exception):
+                    results.append({"ok": False, "path": str(item), "error": str(res_item)})
+                else:
+                    results.append(_maybe_redact_item(res_item))
             _redistribute_batch_budget(results, max_chars)
             return {
                 "ok": True,
@@ -1286,7 +1479,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             }
         if not path:
             return {"ok": False, "error": "Provide either 'path' or 'paths=[...]'."}
-        return await _read_single_path(
+        single_res = await _read_single_path(
             path,
             start_line=start_line,
             max_lines=max_lines,
@@ -1295,6 +1488,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             project_context=project_context,
             outline=outline,
         )
+        return _maybe_redact_item(single_res)
 
     @mcp.tool(annotations=LOCAL_WRITE_ANNOTATIONS)
     async def write_or_edit_file(
@@ -1323,11 +1517,22 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 "path": str(p),
                 "error": "Access denied: .secrets directory is protected by LZX security policy.",
             }
+        prot_err = _is_protected_write_path(p)
+        if prot_err:
+            return {"ok": False, "path": str(p), "error": prot_err}
 
         def _sync_write_or_edit() -> tuple[dict[str, Any], bool]:
-            resolved_key = str(p.resolve()) if p.exists() else str(p)
+            try:
+                return _sync_write_or_edit_inner()
+            except OSError as exc:
+                return {"ok": False, "path": str(p), "error": f"Filesystem error: {exc}"}, False
+
+        def _sync_write_or_edit_inner() -> tuple[dict[str, Any], bool]:
+            resolved_key = str(p.resolve(strict=False))
 
             if mode == "mkdir":
+                if p.exists() and p.is_file():
+                    return {"ok": False, "path": str(p), "error": f"Cannot mkdir; path is an existing file: {p}"}, False
                 existed = p.exists()
                 p.mkdir(parents=True, exist_ok=True)
                 return {"ok": True, "path": str(p), "mode": "mkdir", "existed": existed}, False
@@ -1345,19 +1550,18 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                         "path": str(dst_path),
                         "error": "Access denied: .secrets directory is protected by LZX security policy.",
                     }
+                dst_prot_err = _is_protected_write_path(dst_path)
+                if dst_prot_err:
+                    return {"ok": False, "path": str(dst_path), "error": dst_prot_err}, False
                 dst_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(p), str(dst_path))
                 return {"ok": True, "mode": "move", "source": str(p), "destination": str(dst_path)}, False
-
-            if mode in ("write", "edit") and (xlsx_anchor is not None or p.suffix.lower() == ".xlsx"):
-                if content is None:
-                    return {"ok": False, "error": "XLSX write requires JSON 2D array or {sheet: [[...]]} in content."}, False
-                return _write_xlsx_range(p, content, sheet_spec=xlsx_anchor), False
 
             if mode == "undo":
                 prev_bytes, remaining = _pop_undo(resolved_key)
                 if prev_bytes is None:
                     return {"ok": False, "error": f"No undo snapshot available for: {p}"}, False
+                p.parent.mkdir(parents=True, exist_ok=True)
                 _atomic_write_bytes(p, prev_bytes)
                 _record_observed(resolved_key, _file_fingerprint(p, prev_bytes))
                 return {
@@ -1368,11 +1572,19 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                     "remaining_undo": remaining,
                 }, True
 
+            if p.exists() and p.is_dir():
+                return {"ok": False, "path": str(p), "error": f"Target path is a directory, not a file: {p}"}, False
+
             cas_warning: str | None = None
             orig_bytes: bytes | None = None
+            orig_size = 0
             if p.exists() and p.is_file():
-                orig_bytes = p.read_bytes()
-                cur_fp = _file_fingerprint(p, orig_bytes)
+                orig_size = p.stat().st_size
+                if mode == "append" and orig_size > _STREAMING_FILE_THRESHOLD:
+                    cur_fp = _file_fingerprint(p)
+                else:
+                    orig_bytes = p.read_bytes()
+                    cur_fp = _file_fingerprint(p, orig_bytes)
                 obs = _get_observed(resolved_key)
                 if obs is not None and obs != cur_fp:
                     cas_warning = (
@@ -1386,11 +1598,19 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                             "error": cas_warning,
                         }, False
 
+            if mode in ("write", "edit") and (xlsx_anchor is not None or p.suffix.lower() == ".xlsx"):
+                if content is None:
+                    return {"ok": False, "error": "XLSX write requires JSON 2D array or {sheet: [[...]]} in content."}, False
+                res_x = _write_xlsx_range(p, content, sheet_spec=xlsx_anchor)
+                if cas_warning and res_x.get("ok"):
+                    res_x["cas_warning"] = cas_warning
+                return res_x, False
+
             diff_text: str | None = None
             if mode == "edit":
                 if not p.exists():
                     return {"ok": False, "error": f"File not found for edit: {p}"}, False
-                norm_raw, eol, has_bom, raw_bytes = _read_text_with_format(p)
+                norm_raw, eol, bom, raw_bytes, enc = _read_text_with_format(p)
                 if edits:
                     updated = norm_raw
                     applied = 0
@@ -1413,7 +1633,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                         applied += count_done
                         strategies.append(strategy)
                     _push_undo(resolved_key, raw_bytes)
-                    written = _write_text_with_format(p, updated, eol, has_bom)
+                    written = _write_text_with_format(p, updated, eol, bom, enc)
                     _record_observed(resolved_key, _file_fingerprint(p, written))
                     diff_text = _make_unified_diff(norm_raw, updated, p.name)
                     res: dict[str, Any] = {
@@ -1434,7 +1654,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                     if updated is None:
                         return {"ok": False, **(err_info or {"error": "edit failed"})}, False
                     _push_undo(resolved_key, raw_bytes)
-                    written = _write_text_with_format(p, updated, eol, has_bom)
+                    written = _write_text_with_format(p, updated, eol, bom, enc)
                     _record_observed(resolved_key, _file_fingerprint(p, written))
                     diff_text = _make_unified_diff(norm_raw, updated, p.name)
                     res = {
@@ -1450,15 +1670,16 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                     return {"ok": False, "error": "mode='write' requires content."}, False
                 p.parent.mkdir(parents=True, exist_ok=True)
                 eol = "\n"
-                has_bom = False
+                bom_w: bytes = b""
+                enc_w = "utf-8"
                 old_norm: str | None = None
                 if orig_bytes is not None:
-                    old_norm, eol, has_bom, _ = _read_text_with_format(p)
+                    old_norm, eol, bom_w, _, enc_w = _read_text_with_format(p)
                     _push_undo(resolved_key, orig_bytes)
                 elif "\r\n" in content:
                     eol = "\r\n"
-                written = _write_text_with_format(p, content, eol, has_bom)
-                resolved_key = str(p.resolve())
+                written = _write_text_with_format(p, content, eol, bom_w, enc_w)
+                resolved_key = str(p.resolve(strict=False))
                 _record_observed(resolved_key, _file_fingerprint(p, written))
                 if old_norm is not None:
                     diff_text = _make_unified_diff(old_norm, content.replace("\r\n", "\n"), p.name)
@@ -1474,31 +1695,41 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                     return {"ok": False, "error": "mode='append' requires content."}, False
                 p.parent.mkdir(parents=True, exist_ok=True)
                 eol = "\r\n" if "\r\n" in content else "\n"
+                enc_a = "utf-8"
                 if orig_bytes is not None:
-                    payload = orig_bytes[3:] if orig_bytes.startswith(b"\xef\xbb\xbf") else orig_bytes
-                    orig_text = payload.decode("utf-8", errors="replace")
+                    enc_a, bom_a = _detect_text_encoding(orig_bytes)
+                    payload = orig_bytes[len(bom_a) :] if bom_a else orig_bytes
+                    orig_text = payload.decode(enc_a, errors="replace")
                     crlf_count = orig_text.count("\r\n")
                     lf_count = orig_text.count("\n") - crlf_count
                     eol = "\r\n" if crlf_count > lf_count else "\n"
                     _push_undo(resolved_key, orig_bytes)
+                elif orig_size > _STREAMING_FILE_THRESHOLD and p.exists():
+                    with p.open("rb") as f_sample:
+                        sample = f_sample.read(8192)
+                    enc_a, bom_a = _detect_text_encoding(sample)
+                    sample_text = (sample[len(bom_a) :] if bom_a else sample).decode(enc_a, errors="replace")
+                    crlf_count = sample_text.count("\r\n")
+                    lf_count = sample_text.count("\n") - crlf_count
+                    eol = "\r\n" if crlf_count > lf_count else "\n"
 
                 norm_add = content.replace("\r\n", "\n")
                 out_add = norm_add.replace("\n", "\r\n") if eol == "\r\n" else norm_add
-                encoded = out_add.encode("utf-8")
+                encoded = out_add.encode(enc_a)
 
-                if orig_bytes is None:
+                if orig_bytes is None and orig_size == 0:
                     _atomic_write_bytes(p, encoded)
-                    resolved_key = str(p.resolve())
+                    resolved_key = str(p.resolve(strict=False))
                     _record_observed(resolved_key, _file_fingerprint(p, encoded))
-                elif len(orig_bytes) <= _STREAMING_FILE_THRESHOLD:
+                elif orig_bytes is not None and len(orig_bytes) <= _STREAMING_FILE_THRESHOLD:
                     merged = orig_bytes + encoded
                     _atomic_write_bytes(p, merged)
-                    resolved_key = str(p.resolve())
+                    resolved_key = str(p.resolve(strict=False))
                     _record_observed(resolved_key, _file_fingerprint(p, merged))
                 else:
                     with p.open("ab") as f:
                         f.write(encoded)
-                    resolved_key = str(p.resolve())
+                    resolved_key = str(p.resolve(strict=False))
                     _record_observed(resolved_key, _file_fingerprint(p))
 
                 res = {
@@ -1537,6 +1768,12 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         context_lines=0..10 (rg -C equivalent), include_hidden=True for dotfiles
         (auto-excluding .git/__pycache__/node_modules/.venv/.secrets), and literal=True for fixed-string matching."""
         root_path = Path(root).expanduser()
+        if _is_blocked_secret_path(root_path):
+            return {
+                "ok": False,
+                "path": str(root_path),
+                "error": "Access denied: .secrets directory is protected by LZX security policy.",
+            }
         if not await asyncio.to_thread(root_path.exists):
             return {"ok": False, "error": f"Root path not found: {root_path}"}
         max_results = max(1, min(max_results, 300))
@@ -1563,18 +1800,20 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 cmd.extend(["-C", str(context_lines)])
             if include_hidden:
                 cmd.append("--hidden")
-            for skip_d in sorted(TREE_SKIP_DIRS):
-                cmd.extend(["--glob", f"!{skip_d}"])
             if literal:
                 cmd.append("--fixed-strings")
             if glob:
                 cmd.extend(["--glob", glob])
+            # Place security/noise exclusions AFTER user --glob (ripgrep last-match-wins)
+            for skip_d in sorted(TREE_SKIP_DIRS):
+                cmd.extend(["--glob", f"!{skip_d}", "--glob", f"!**/{skip_d}/**"])
             cmd.extend([pattern, str(root_path)])
             rc, out_txt, err_txt = await _run_subprocess_async(cmd, timeout=20.0)
+            out_txt, n_red = redact_secrets_text(out_txt)
             lines = out_txt.splitlines()
             line_cap = max_results * (1 + 2 * context_lines) if context_lines > 0 else max_results
             line_cap = min(line_cap, 1500)
-            return {
+            res_rg: dict[str, Any] = {
                 "ok": rc in (0, 1),
                 "engine": "rg",
                 "count": min(len(lines), line_cap),
@@ -1582,6 +1821,9 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 "matches": lines[:line_cap],
                 "stderr": err_txt.strip() or None,
             }
+            if n_red > 0:
+                res_rg["redacted_secrets"] = n_red
+            return res_rg
 
         if mode == "files" and fd:
             extra: list[str] = ["--ignore-case" if ignore_case else "--case-sensitive"]
@@ -1717,31 +1959,72 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         key = path.strip().lower()
 
         def _sync_load_and_crop_file(file_path: Path) -> tuple[bytes | None, Image.Image | None, int, str | None]:
+            if _is_blocked_secret_path(file_path):
+                return None, None, 0, "Access denied: .secrets directory is protected by LZX security policy."
             if not file_path.exists() or not file_path.is_file():
                 return None, None, 0, f"Image not found: {file_path}"
-            raw_bytes = file_path.read_bytes()
+            try:
+                raw_bytes = file_path.read_bytes()
+            except OSError as exc:
+                return None, None, 0, f"Failed to read image file '{file_path}': {exc}"
             if crop is None:
                 return raw_bytes, None, len(raw_bytes), None
-            with Image.open(io.BytesIO(raw_bytes)) as im:
-                im = ImageOps.exif_transpose(im)
-                cropped_im, crop_err = _apply_crop(im, crop)
-                if crop_err or cropped_im is None:
-                    return None, None, len(raw_bytes), crop_err or "Invalid crop."
-                return None, cropped_im.copy(), len(raw_bytes), None
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as im:
+                    im = ImageOps.exif_transpose(im)
+                    cropped_im, crop_err = _apply_crop(im, crop)
+                    if crop_err or cropped_im is None:
+                        return None, None, len(raw_bytes), crop_err or "Invalid crop."
+                    return None, cropped_im.copy(), len(raw_bytes), None
+            except Exception as exc:
+                return None, None, len(raw_bytes), f"Invalid or corrupted image '{file_path.name}': {exc}"
 
-        if key == "clipboard":
-            clip = await asyncio.to_thread(ImageGrab.grabclipboard)
-            if isinstance(clip, Image.Image):
-                cropped, err = await asyncio.to_thread(_apply_crop, clip, crop)
+        try:
+            if key == "clipboard":
+                clip = await asyncio.to_thread(ImageGrab.grabclipboard)
+                if isinstance(clip, Image.Image):
+                    cropped, err = await asyncio.to_thread(_apply_crop, clip, crop)
+                    if err or cropped is None:
+                        return ToolResult(content=[TextContent(type="text", text=err or "Invalid crop.")], is_error=True)
+                    img_block, summary, meta = await image_pipeline.process_pil_image(
+                        cropped, max_edge=max_edge, quality=quality, upload_url=upload_url
+                    )
+                    label = "clipboard"
+                elif isinstance(clip, list) and clip:
+                    p_clip = Path(clip[0])
+                    raw, cropped_im, orig_len, load_err = await asyncio.to_thread(_sync_load_and_crop_file, p_clip)
+                    if load_err:
+                        return ToolResult(content=[TextContent(type="text", text=load_err)], is_error=True)
+                    if cropped_im is not None:
+                        img_block, summary, meta = await image_pipeline.process_pil_image(
+                            cropped_im, max_edge=max_edge, quality=quality, upload_url=upload_url, orig_bytes=orig_len
+                        )
+                    else:
+                        assert raw is not None
+                        img_block, summary, meta = await image_pipeline.process_image_bytes(
+                            raw, max_edge=max_edge, quality=quality, upload_url=upload_url
+                        )
+                    label = f"clipboard:{p_clip.name}"
+                else:
+                    return ToolResult(
+                        content=[TextContent(type="text", text="Clipboard does not currently contain an image.")],
+                        is_error=True,
+                    )
+            elif key == "screen":
+                def _grab_and_crop_screen() -> tuple[Image.Image | None, str | None]:
+                    shot = ImageGrab.grab(all_screens=all_screens)
+                    return _apply_crop(shot, crop)
+
+                cropped, err = await asyncio.to_thread(_grab_and_crop_screen)
                 if err or cropped is None:
                     return ToolResult(content=[TextContent(type="text", text=err or "Invalid crop.")], is_error=True)
                 img_block, summary, meta = await image_pipeline.process_pil_image(
                     cropped, max_edge=max_edge, quality=quality, upload_url=upload_url
                 )
-                label = "clipboard"
-            elif isinstance(clip, list) and clip:
-                p_clip = Path(clip[0])
-                raw, cropped_im, orig_len, load_err = await asyncio.to_thread(_sync_load_and_crop_file, p_clip)
+                label = "screen(all)" if all_screens else "screen"
+            else:
+                p = Path(path).expanduser()
+                raw, cropped_im, orig_len, load_err = await asyncio.to_thread(_sync_load_and_crop_file, p)
                 if load_err:
                     return ToolResult(content=[TextContent(type="text", text=load_err)], is_error=True)
                 if cropped_im is not None:
@@ -1753,39 +2036,12 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                     img_block, summary, meta = await image_pipeline.process_image_bytes(
                         raw, max_edge=max_edge, quality=quality, upload_url=upload_url
                     )
-                label = f"clipboard:{p_clip.name}"
-            else:
-                return ToolResult(
-                    content=[TextContent(type="text", text="Clipboard does not currently contain an image.")],
-                    is_error=True,
-                )
-        elif key == "screen":
-            def _grab_and_crop_screen() -> tuple[Image.Image | None, str | None]:
-                shot = ImageGrab.grab(all_screens=all_screens)
-                return _apply_crop(shot, crop)
-
-            cropped, err = await asyncio.to_thread(_grab_and_crop_screen)
-            if err or cropped is None:
-                return ToolResult(content=[TextContent(type="text", text=err or "Invalid crop.")], is_error=True)
-            img_block, summary, meta = await image_pipeline.process_pil_image(
-                cropped, max_edge=max_edge, quality=quality, upload_url=upload_url
+                label = p.name
+        except Exception as exc:
+            return ToolResult(
+                content=[TextContent(type="text", text=f"Failed to process image '{path}': {exc}")],
+                is_error=True,
             )
-            label = "screen(all)" if all_screens else "screen"
-        else:
-            p = Path(path).expanduser()
-            raw, cropped_im, orig_len, load_err = await asyncio.to_thread(_sync_load_and_crop_file, p)
-            if load_err:
-                return ToolResult(content=[TextContent(type="text", text=load_err)], is_error=True)
-            if cropped_im is not None:
-                img_block, summary, meta = await image_pipeline.process_pil_image(
-                    cropped_im, max_edge=max_edge, quality=quality, upload_url=upload_url, orig_bytes=orig_len
-                )
-            else:
-                assert raw is not None
-                img_block, summary, meta = await image_pipeline.process_image_bytes(
-                    raw, max_edge=max_edge, quality=quality, upload_url=upload_url
-                )
-            label = p.name
 
         return ToolResult(
             content=[

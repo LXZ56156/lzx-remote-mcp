@@ -40,5 +40,5 @@
 ## 3. 工程执行规范
 
 - 改动 VPS 防火墙、systemd 服务或 Windows 服务前，先备份现有配置并保留明确回滚命令。
-- 每次功能开发或部署节点完成后，必须先跑本地单元测试（`tests/test_v7_unit.py` + `tests/test_v8_unit.py`）与公网验收探针（`scripts/e2e_verify.py`：TLS P-256 校验、OAuth 发现端点、`/mcp` 握手、ConPTY 会话持久性、WebP 双模看图延迟与 `/healthz` 遥测）并记录实测结果，再更新 `docs/PROGRESS.md`。
+- 每次功能开发或部署节点完成后，必须先跑本地单元测试（`tests/test_v7_unit.py` + `tests/test_v8_unit.py` + `tests/test_v9_deep_sim.py`）与公网验收探针（`scripts/e2e_verify.py`：TLS P-256 校验、OAuth 发现端点、`/mcp` 握手、ConPTY 会话持久性、WebP 双模看图延迟与 `/healthz` 遥测）并记录实测结果，再更新 `docs/PROGRESS.md`。
 - 始终使用简体中文撰写文档与汇报，保留技术术语与路径原文。

@@ -47,7 +47,7 @@ def acquire_single_instance_mutex() -> int | None:
     kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
 
-    for name in (LOCAL_MUTEX_NAME, MUTEX_NAME):
+    for name in (MUTEX_NAME, LOCAL_MUTEX_NAME):
         ctypes.set_last_error(0)
         handle = kernel32.CreateMutexW(None, False, name)
         err = ctypes.get_last_error()
@@ -130,6 +130,7 @@ def main() -> None:
         t0 = time.monotonic()
         port_forward_failed = False
         logger.info("Starting hidden OpenSSH reverse tunnel -> zgo-hk (127.0.0.1:18080 -> 127.0.0.1:8765)")
+        proc: subprocess.Popen[str] | None = None
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -153,6 +154,19 @@ def main() -> None:
         except Exception as exc:
             logger.error("Tunnel launch error: %s", exc)
             rc = -1
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
 
         lived = time.monotonic() - t0
         if port_forward_failed:

@@ -32,7 +32,10 @@ if sys.platform == "win32":
 
     subprocess.Popen.__init__ = _silent_popen_init  # type: ignore[method-assign]
 
-from fastmcp import Client, FastMCP
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+from fastmcp import Client, Context, FastMCP
 from fastmcp.client.transports import StdioTransport
 from fastmcp.server import create_proxy
 from fastmcp.server.middleware import Middleware, MiddlewareContext
@@ -58,7 +61,7 @@ from .config import (
     load_browser_allowlist,
     load_secrets,
 )
-from .core_tools import READ_ONLY_ANNOTATIONS, get_core_tools_stats, register_core_tools
+from .core_tools import READ_ONLY_ANNOTATIONS, get_core_tools_stats, redact_secrets_text, register_core_tools
 from .image_middleware import ImageOptimizationMiddleware, ImagePipeline
 from .lazy_serena import LazySerenaManager, build_lazy_serena_server
 from .oauth_provider import PersistentNonRotatingOAuthProvider
@@ -121,11 +124,15 @@ def _eval_step_re_expr(idx_str: str | None, raw_pat: str, full_expr: str, step_o
 
 
 def _scan_re_close_paren(text: str, start: int) -> int:
-    """Find the matching closing ')' for `.re(...)`, respecting quotes, escapes, and nested parentheses."""
+    """Find the matching closing ')' for `.re(...)`, respecting quotes, escapes, char classes [...], and nested parens."""
     depth = 1
     in_quote: str | None = None
+    in_charclass = False
     i = start
     n = len(text)
+    first_non_ws = start
+    while first_non_ws < n and text[first_non_ws].isspace():
+        first_non_ws += 1
     while i < n:
         ch = text[i]
         if ch == "\\" and i + 1 < n:
@@ -134,9 +141,14 @@ def _scan_re_close_paren(text: str, start: int) -> int:
         if in_quote:
             if ch == in_quote:
                 in_quote = None
+        elif in_charclass:
+            if ch == "]":
+                in_charclass = False
         else:
-            if ch in ("'", '"') and i == start:
+            if ch in ("'", '"') and i == first_non_ws:
                 in_quote = ch
+            elif ch == "[":
+                in_charclass = True
             elif ch == "(":
                 depth += 1
             elif ch == ")":
@@ -147,10 +159,13 @@ def _scan_re_close_paren(text: str, start: int) -> int:
     return -1
 
 
-def _replace_step_re_refs(text: str, step_outputs: list[dict[str, Any]]) -> str:
+def _replace_step_re_refs_with_placeholders(
+    text: str, step_outputs: list[dict[str, Any]]
+) -> tuple[str, list[tuple[str, str]]]:
     if ".re(" not in text:
-        return text
+        return text, []
     parts: list[str] = []
+    placeholders: list[tuple[str, str]] = []
     pos = 0
     for m in _STEP_RE_PREFIX_RE.finditer(text):
         if m.start() < pos:
@@ -161,10 +176,13 @@ def _replace_step_re_refs(text: str, step_outputs: list[dict[str, Any]]) -> str:
         parts.append(text[pos : m.start()])
         raw_pat = text[m.end() : close_idx]
         full_expr = text[m.start() : close_idx + 1]
-        parts.append(_eval_step_re_expr(m.group(1), raw_pat, full_expr, step_outputs))
+        val = _eval_step_re_expr(m.group(1), raw_pat, full_expr, step_outputs)
+        token = f"\x00LZX_RE_PH_{len(placeholders)}\x00"
+        placeholders.append((token, val))
+        parts.append(token)
         pos = close_idx + 1
     parts.append(text[pos:])
-    return "".join(parts)
+    return "".join(parts), placeholders
 
 
 def _eval_step_ref(match: re.Match[str], step_outputs: list[dict[str, Any]]) -> Any:
@@ -218,7 +236,7 @@ def _resolve_step_templates(obj: Any, step_outputs: list[dict[str, Any]]) -> Any
         if "$" not in obj:
             return obj
 
-        out = _replace_step_re_refs(obj, step_outputs)
+        out, placeholders = _replace_step_re_refs_with_placeholders(obj, step_outputs)
 
         def _repl(m: re.Match[str]) -> str:
             val = _eval_step_ref(m, step_outputs)
@@ -226,7 +244,10 @@ def _resolve_step_templates(obj: Any, step_outputs: list[dict[str, Any]]) -> Any
                 return json.dumps(val, ensure_ascii=False)
             return str(val)
 
-        return _STEP_REF_RE.sub(_repl, out)
+        out = _STEP_REF_RE.sub(_repl, out)
+        for token, val in placeholders:
+            out = out.replace(token, val)
+        return out
     if isinstance(obj, list):
         return [_resolve_step_templates(x, step_outputs) for x in obj]
     if isinstance(obj, dict):
@@ -293,7 +314,8 @@ def _summarize_args(arguments: Any) -> dict[str, Any]:
         if _SENSITIVE_ARG_RE.search(ks):
             out[ks] = "***"
         elif isinstance(v, str):
-            out[ks] = v if len(v) <= 80 else v[:77] + "..."
+            redacted_v, _ = redact_secrets_text(v)
+            out[ks] = redacted_v if len(redacted_v) <= 80 else redacted_v[:77] + "..."
         elif isinstance(v, (int, float, bool)) or v is None:
             out[ks] = v
         elif isinstance(v, list):
@@ -325,9 +347,79 @@ def _result_is_logical_error(result: Any) -> bool:
     return False
 
 
+class _OriginGuardASGI:
+    """ASGI middleware validating HTTP Origin header against an allowlist to block DNS Rebinding / CSRF."""
+
+    def __init__(self, app: Any, *, allowed_origins: set[str]) -> None:
+        self._app = app
+        self._allowed = {o.rstrip("/").lower() for o in allowed_origins if o}
+
+    def _is_origin_allowed(self, origin: str) -> bool:
+        norm = origin.strip().rstrip("/").lower()
+        if not norm:
+            return True
+        if norm in self._allowed:
+            return True
+        try:
+            parsed = urlparse(norm)
+            if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+                return True
+        except Exception:
+            return False
+        return False
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            headers = scope.get("headers") or []
+            origin_val = ""
+            for k, v in headers:
+                if k.lower() == b"origin":
+                    origin_val = v.decode("latin-1", errors="ignore")
+                    break
+            if origin_val and not self._is_origin_allowed(origin_val):
+                body = json.dumps(
+                    {"ok": False, "error": f"Forbidden Origin: {origin_val}"},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 403,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self._app(scope, receive, send)
+
+
+def _create_audit_logger() -> logging.Logger:
+    audit_log = logging.getLogger("lzx-remote-mcp.audit")
+    audit_log.setLevel(logging.INFO)
+    audit_log.propagate = False
+    if not audit_log.handlers:
+        try:
+            logs_dir = PROJECT_ROOT / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            ah = RotatingFileHandler(
+                logs_dir / "audit.jsonl",
+                maxBytes=10 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )
+            ah.setFormatter(logging.Formatter("%(message)s"))
+            audit_log.addHandler(ah)
+        except Exception as exc:
+            log.warning("Failed to initialize audit.jsonl logger: %s", exc)
+    return audit_log
+
+
 class _GatewayActivityMiddleware(Middleware):
     """Tracks gateway-wide tool activity, accurate logical/exception error rates,
-    per-tool latency stats, and a bounded 100-entry recent call ring buffer."""
+    per-tool latency stats, a bounded 100-entry recent call ring buffer, and optional audit.jsonl persistence."""
 
     def __init__(
         self,
@@ -337,6 +429,7 @@ class _GatewayActivityMiddleware(Middleware):
         tool_latency: dict[str, dict[str, float]],
         error_counter: list[int],
         recent_calls: deque[dict[str, Any]],
+        audit_logger: logging.Logger | None = None,
     ) -> None:
         self._on_activity = on_activity
         self._tool_counts = tool_counts
@@ -344,6 +437,7 @@ class _GatewayActivityMiddleware(Middleware):
         self._tool_latency = tool_latency
         self._error_counter = error_counter
         self._recent_calls = recent_calls
+        self._audit_logger = audit_logger
 
     def _record_latency(self, name: str, elapsed_ms: float) -> None:
         stat = self._tool_latency.get(name)
@@ -377,15 +471,20 @@ class _GatewayActivityMiddleware(Middleware):
         finally:
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
             self._record_latency(name, elapsed_ms)
-            self._recent_calls.append(
-                {
-                    "ts": round(time.time(), 1),
-                    "tool": name,
-                    "ok": ok,
-                    "elapsed_ms": elapsed_ms,
-                    "args": args_preview,
-                }
-            )
+            entry = {
+                "ts": round(time.time(), 1),
+                "ts_iso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "tool": name,
+                "ok": ok,
+                "elapsed_ms": elapsed_ms,
+                "args": args_preview,
+            }
+            self._recent_calls.append(entry)
+            if self._audit_logger is not None:
+                try:
+                    self._audit_logger.info(json.dumps(entry, ensure_ascii=False))
+                except Exception:
+                    pass
 
 
 def build_gateway() -> FastMCP:
@@ -540,6 +639,7 @@ def build_gateway() -> FastMCP:
                 tool_latency_stats,
                 tool_error_counter,
                 recent_tool_calls,
+                audit_logger=_create_audit_logger(),
             ),
             ImageOptimizationMiddleware(image_pipeline),
         ],
@@ -678,6 +778,7 @@ def build_gateway() -> FastMCP:
         arguments: dict[str, Any] | None = None,
         steps: list[dict[str, Any]] | None = None,
         stop_on_error: bool = True,
+        ctx: Context | None = None,
     ) -> ToolResult:
         """Invoke an allowlisted subtool (browser_*, desktop_*, or serena_*) using structured JSON arguments,
         OR execute a multi-step local pipeline in a single RTT via steps=[{tool_name, arguments}, ...].
@@ -705,7 +806,26 @@ def build_gateway() -> FastMCP:
             for idx, step in enumerate(steps):
                 if "sleep_ms" in step and not (step.get("tool_name") or step.get("name")):
                     t_step = time.perf_counter()
-                    sleep_ms = max(1, min(int(step["sleep_ms"]), 10000))
+                    try:
+                        raw_sleep = step["sleep_ms"]
+                        if isinstance(raw_sleep, bool) or raw_sleep is None:
+                            raise ValueError("sleep_ms must be an integer between 1 and 10000.")
+                        sleep_ms = max(1, min(int(raw_sleep), 10000))
+                    except (ValueError, TypeError) as exc:
+                        any_error = True
+                        step_outputs.append({"text": "", "json": None})
+                        step_summaries.append(
+                            {
+                                "step": idx + 1,
+                                "tool_name": "sleep",
+                                "ok": False,
+                                "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
+                                "error": f"Invalid sleep_ms value: {exc}",
+                            }
+                        )
+                        if stop_on_error:
+                            break
+                        continue
                     await asyncio.sleep(sleep_ms / 1000.0)
                     step_outputs.append({"text": f"slept {sleep_ms}ms", "json": {"slept_ms": sleep_ms}})
                     step_summaries.append(
@@ -718,6 +838,15 @@ def build_gateway() -> FastMCP:
                         }
                     )
                     success_count += 1
+                    if ctx is not None:
+                        try:
+                            await ctx.report_progress(
+                                progress=idx + 1,
+                                total=len(steps),
+                                message=f"Step {idx + 1}/{len(steps)}: sleep({sleep_ms}ms)",
+                            )
+                        except Exception:
+                            pass
                     continue
 
                 s_name = str(step.get("tool_name") or step.get("name") or "").strip()
@@ -771,6 +900,15 @@ def build_gateway() -> FastMCP:
                     if isinstance(parsed_json, dict) and parsed_json and _try_parse_json(combined_full) is None:
                         step_summary["json_keys"] = list(parsed_json.keys())[:12]
                     step_summaries.append(step_summary)
+                    if ctx is not None:
+                        try:
+                            await ctx.report_progress(
+                                progress=idx + 1,
+                                total=len(steps),
+                                message=f"Step {idx + 1}/{len(steps)}: {s_name}",
+                            )
+                        except Exception:
+                            pass
                     if s_is_err:
                         any_error = True
                         if stop_on_error:
@@ -854,7 +992,22 @@ def build_gateway() -> FastMCP:
             "serena": serena_manager.status() if serena_manager else None,
         }
         if request.query_params.get("detail", "").lower() in ("1", "true", "yes"):
-            payload["recent_calls"] = list(recent_tool_calls)[-50:]
+            peer_host = request.client.host if request.client else ""
+            is_local_direct = (
+                peer_host in ("127.0.0.1", "::1", "localhost")
+                and not request.headers.get("x-forwarded-for")
+            )
+            authed_bearer = False
+            if not is_local_direct:
+                auth_hdr = request.headers.get("authorization", "")
+                if auth_hdr.lower().startswith("bearer "):
+                    tok = auth_hdr[7:].strip()
+                    if tok:
+                        authed_bearer = (await oauth_provider.load_access_token(tok)) is not None
+            if is_local_direct or authed_bearer:
+                payload["recent_calls"] = list(recent_tool_calls)[-50:]
+            else:
+                payload["detail_restricted"] = True
         return JSONResponse(payload)
 
     return mcp
@@ -872,6 +1025,16 @@ def main() -> None:
         transport="streamable-http",
         stateless_http=False,
         session_idle_timeout=1800.0,
+    )
+    pub_parsed = urlparse(PUBLIC_BASE_URL)
+    pub_origin = f"{pub_parsed.scheme}://{pub_parsed.netloc}" if pub_parsed.scheme and pub_parsed.netloc else ""
+    app = _OriginGuardASGI(
+        app,
+        allowed_origins={
+            pub_origin,
+            "https://gemini.google.com",
+            "https://aistudio.google.com",
+        },
     )
     log.info(
         "Starting LZX Remote MCP Gateway on http://%s:%d/mcp (public: %s/mcp, stateful session_idle_timeout=1800s)",

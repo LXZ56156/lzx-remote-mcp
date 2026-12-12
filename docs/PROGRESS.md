@@ -100,3 +100,26 @@
   - **核心工具能力补齐（严格维持 8 顶层工具）**（`gateway/core_tools.py`）：`read_file(paths=[...])` 新增注水法预算再分配；`write_or_edit_file` 新增 `mode="mkdir"`、`mode="move"`（`destination` 参数）及原生 `.xlsx` / `.xlsx#Sheet!A1:C5` 单元格区间写入（支持 `undo` 与原子写）；`_run_quick_verify()` 新增 `.ps1`/`.psm1` PowerShell 静态 AST 校验。
   - **管线增强、双子系统预热与调用审计**（`gateway/server.py`、`scripts/status.ps1`）：`call_subtool` 新增 `{"sleep_ms": N}` 等待步、平衡括号 `$steps[i].re(pattern)` / `$prev.re(pattern)` 正则提取及逻辑错误拦截；启动并发预热 `codex-cua` + `codex-browser`（实测 `browser=553.3ms`）；`_GatewayActivityMiddleware` 精准统计 `ok: false` 逻辑错误、分工具耗时及 100 条脱敏调用环缓，`/healthz?detail=1` 暴露最近 50 条调用记录。
   - **验证与技能同步**：新增 `tests/test_v8_unit.py`（全量单测 **16/16 PASS**，0 警告），`scripts/e2e_verify.py` 新增 `5e` V8 回归（公网 **23/23 PASS**，`39.49s`），同步更新 `README.md`、`AGENTS.md` 与 `local-agent-workflow` 技能。
+- [x] **M11：V9 终极深度模拟审计与安全/并发/边界全量收尾（2026-12-12 全量单测 31/31 + E2E 24/24 + 公网真机复验 PASS）**
+  - **P0 高危安全边界彻底封堵**：
+    - `gateway/core_tools.py`：`_is_blocked_secret_path` 新增 Windows Extended-Length Path（`\\?\` / `\\?\UNC\` / `//?/`）前缀剥离与大小写不敏感校验；`search_files` 入口强制拦截 `.secrets` 并将 `rg` 的 `--glob !.secrets` / `!**/.secrets/**` 后置防用户 `--glob` 覆盖；`read_image_fast` 补齐 `.secrets` 拦截。
+    - `gateway/server.py`：`/healthz?detail=1` 隐私加固，仅本机直连（无 `X-Forwarded-For`）或携带有效 OAuth Bearer Token 才返回 `recent_calls`，公网匿名请求返回 `detail_restricted: true` 零流水泄露。
+  - **P1 并发竞态、状态机与数据边界修复**：
+    - `gateway/oauth_provider.py`：`/oauth/consent` POST 原子校验 `DELETE FROM oauth_pending` `rowcount == 1` 消除 TOCTOU 并发重复签发授权码；`_is_rate_limited` 清理空条目防内存无界增长；`exchange_refresh_token` 顺带清理过期 access token 并保留 `resource`。
+    - `gateway/shell_pool.py`：`Set-Location -ErrorAction Stop` 移入 `try` 块，不存在的 `cwd` 立即失败不再静默在旧目录执行；活跃命令未结束发新命令返回 `busy=True` 防 stdin 串扰；进程退出或并发 `close=True` 返回 `exited=True, timed_out=False` 不再误报超时；`raw_stdin` 与 `command=""` 轮询响应并发 `_interrupted_event`。
+    - `gateway/server.py`：`call_subtool` 管线 `.re(...)` 解析器支持字符类 `[...]` 与前导空白引号，并以占位符机制彻底杜绝 `.re()` 输出被 `_STEP_REF_RE` 二次模板注入；`sleep_ms` 非法值捕获并返回结构化错误。
+    - `gateway/lazy_serena.py`：`call_tool` 失败重试仅在 `self._client is client` 时关闭失效句柄，根治并发级联重启与误杀。
+    - `gateway/core_tools.py`：拒绝空 `old_text` 防 `replace_all=True` 破坏文件；`write_or_edit_file` 统一 `resolve(strict=False)` 使删文件后相对路径 `undo` 依然生效；`.xlsx` 写入先全量校验再压 undo 栈、尊重 `strict_cas` 且新建自定义 sheet 不残留默认空 `"Sheet"`；捕获目录/文件类型冲突与 `OSError`；`read_file(paths=[...])` 启用单文件异常隔离。
+  - **P2 体验、编码与运维加固**：
+    - `gateway/core_tools.py`：修复 `.xlsx` 范围分页 `start_line` 翻页偏移提示；支持 UTF-16 LE/BE BOM 文本无损读写；`read_image_fast` 捕获非图片/损坏图片返回 `is_error=True`；`mode="append"` >1 MB 大文件仅采前 8 KB 判 EOL 跳过全量读。
+    - `scripts/tunnel_supervisor.pyw`：单实例互斥锁改为优先 `Global\` 再 fallback `Local\`；`proc` 循环增加 `finally` 强清理。
+  - **开源生态借鉴四项轻量增强（不增工具数、零依赖）**：
+    - `gateway/core_tools.py`：新增高置信度通用凭据脱敏器 `redact_secrets_text`（默认对 `shell_run`/`read_file`/`search_files` 输出自动脱敏私钥、GitHub/OpenAI/Anthropic/Google/AWS/Slack/Bearer Token 与 `.env` 敏感赋值，支持 `redact_secrets=False` 覆盖）以及高危系统/凭据目录写保护（`~/.ssh`、`C:\Windows\System32`、`SysWOW64`）。
+    - `gateway/server.py`：新增 `_OriginGuardASGI` 中间件校验 HTTP `Origin` 防 DNS Rebinding（实测公网 `evil.example.com` 返回 `403`、`gemini.google.com` 返回 `200`）；`_GatewayActivityMiddleware` 持久化脱敏调用流水至轮转 `logs/audit.jsonl`（10 MB × 3）。
+    - `gateway/shell_pool.py` & `gateway/server.py`：接入 MCP `Context.report_progress` 实时进度推送（`shell_run` 超过 3s 后每 2s 推送心跳，`call_subtool(steps=...)` 每步推送完成进度）。
+  - **全量回归与收尾验收**：新增 `tests/test_v9_deep_sim.py`（全量单测 **31/31 PASS**），`scripts/e2e_verify.py` 新增 `5f` V9 回归、Origin 403、`/healthz?detail=1` 隐私隔离与 `logs/audit.jsonl` 落盘断言（**24/24 PASS**）。
+  - **云端 Gemini 真机全量深度审计补丁（4 项闭环复验 PASS）**：
+    - `gateway/core_tools.py`：拆分 `_PROTECTED_READ_DIRS`（仅 `~/.ssh`，报 `Read access denied`）与 `_PROTECTED_WRITE_DIRS`（`~/.ssh`/`System32`/`SysWOW64`），不再误拦截 `C:\Windows\System32` 只读访问；`_run_quick_verify` `.ps1` AST 校验强制设置 `[Console]::OutputEncoding = UTF-8` 消除中文 Windows GBK 乱码。
+    - `gateway/server.py`：`_summarize_args` 在 80 字符截断前先对字符串参数调用 `redact_secrets_text`，杜绝 `command`/`content` 中明文凭据落盘 `logs/audit.jsonl` 与 `/healthz?detail=1`。
+    - `gateway/shell_pool.py`：`ANSI_ESCAPE_RE` 补齐 `[78=>]`（`DECSC/DECRC`/`DECKPAM/DECKPNM`），消除 `git diff --stat` 等命令输出首尾残留的孤立 `=` / `>` 字符。
+    - 补齐 `test_v10_audit_fixes_regression` 回归测试（31/31 PASS），重启网关后经公网真机逐项复验通过。

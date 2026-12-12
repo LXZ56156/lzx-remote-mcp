@@ -7,14 +7,14 @@
 - **零成本独享限额 HTTPS**：基于香港 `zgo-hk` (`38.175.199.237`) + DuckDNS 免费二级域名 `https://lzx-mcp-hk.duckdns.org/mcp`（位于 Public Suffix List 独享 Let's Encrypt 限额，满足 Gemini 网页端强制 FQDN 校验）+ Caddy v2.11.9 自动签发 90 天 ECDSA P-256 域名证书（禁用 HTTP/3 与现有 HY2 `UDP 443` 零冲突）。
 - **零误报原生反向隧道**：使用微软原生签名 OpenSSH (`ssh.exe -N -T -R 127.0.0.1:18080:127.0.0.1:8765 zgo-hk`) 配合 `zgo-hk` `sshd` 保活（`ClientAliveInterval 15`, `ClientAliveCountMax 2`）、无窗口 `pythonw.exe` 智能退避守护（Named Mutex 单实例锁 + 孤儿 `ssh.exe` 自动清理 + 公共 Win32 `KILL_ON_JOB_CLOSE` Job Object 托管），规避 Defender 误报并彻底杜绝端口冲突与孤儿进程。
 - **图片提速 30–200 倍 + 剪贴板/桌面对话直达**：全局 `ImageOptimizationMiddleware` 与 `read_image_fast` 支持本地图片、`clipboard`（`Win+Shift+S` 剪贴板）与 `screen`（直出 WebP 跳过 PNG 中转，支持 `crop=[x,y,w,h]` 与 `all_screens`），编码低至 **60–70 ms**，直连 `38.175.199.237` 上传并返回 10 分钟 TTL `https://lzx-mcp-hk.duckdns.org/i/<id>.webp` 临时短链（`systemd timer` 每 5 分钟自动清理）。
-- **上下文极简 + 本地 Agent 级 V8 体验（精确暴露 8 个工具，节省 93%+ Token 且 100% 兼容 Gemini 安全策略）**：
+- **上下文极简 + 本地 Agent 级 V9 体验（精确暴露 8 个工具，节省 93%+ Token 且 100% 兼容 Gemini 安全策略）**：
   - **5 个高频直通工具**：
-    - `shell_run`：持久 ConPTY（移除 `PSReadLine` + UTF-8 Base64 点源单行执行，多行/引号/here-string/局部变量零回显零丢行）+ `$LASTEXITCODE=$null` 安全兼容 + PowerShell `[Diagnostics.Stopwatch]` 精确计时 + 双缓冲增量 ANSI 清洗（O(chunk) 与 2 MB 滚动轮询偏移完全对齐）+ `raw_stdin=True` 交互式 REPL（双分支回显剥离）+ 无锁零假超时 `interrupt=True` Ctrl+C 与 `close=True` 句柄零泄漏释放会话 + 池级 `asyncio.Lock` 防并发重复拉起 + RTK 风格 `compact=True` 输出降噪 + 30 分钟闲置 GC；
-    - `read_file`：行号分页 + >1 MB 流式切片防 OOM + `start_line < 0` 反向 tail + `outline=True` `<5 ms` AST/正则/Markdown 代码大纲（`.py/.ts/.js/.go/.rs/.ps1/.c/.h/.cpp/.hpp/.md`）+ `paths=[...]` `asyncio.gather` 真并发批量读与注水法预算再分配 + 8 KB 二进制嗅探拦截 + `.secrets/` 路径硬防护 + 递归目录树（附带 `git status`/提交/文档索引）+ 分页 `.pdf`/`.docx`/`.xlsx`（支持 `#Sheet!A1:D50` 锚点区间）抽取；
-    - `write_or_edit_file`：原子 `os.replace` 写入（含 Windows `PermissionError` 指数退避重试）+ `mode="mkdir"` / `mode="move"`（`destination` 参数）+ 原生 `.xlsx` / `.xlsx#Sheet!A1:C5` 单元格区间写入 + `.secrets/` 路径硬防护 + LF/CRLF 与 UTF-8 BOM 原样保留（含 CRLF-safe `append`）+ 精确/缩进自适应空白容错匹配瀑布（失败返回 `closest_match` diff）+ 原子批改 `edits` + CAS 并发告警/`strict_cas=True` 硬拦截 + 20 步 `mode="undo"` 一键回滚 + 3 行 unified diff 与零落盘 `.py`/`.json`/`.toml`/`.yaml`/`.js`/`.ps1` AST 语法校验；
-    - `search_files`：`rg`/`fd`/Python 三引擎统一支持 `ignore_case`、`context_lines=0..10`、动态 `--max-count`、`glob`、`include_hidden=True` 与 `literal=True`（全链路自动排除 `.secrets` 与构建噪音目录）；
-    - `read_image_fast`：全异步双模 WebP + 短链读图（支持文件/`clipboard`/`screen`/`crop`/`all_screens`）。
-  - **3 个声明式子系统路由元工具**（`search`、`get_schema`、`call_subtool`）：子工具元数据常驻内存缓存（53 子工具，`get_schema` 实测 ~8 ms）；`call_subtool` 支持单工具调用与 `steps=[...]` 单次 RTT 本地多步管线（支持 `{"sleep_ms": N}` 等待步与 `$steps[i].json.a.b[0]` / `$steps[i].re(pattern)` / `$prev.*` 变量传递）；收纳启动并发预热的裁剪版 `codex-browser`（65 → 16，含 `codex_user_tabs` / `codex_claim_tab` / `codex_finalize` 完整标签接管释放闭环，后台静默不抢焦点）、后台静默全预热的 `codex-cua`（14）以及 **零唤醒懒加载 + 自动 `session` 注入 + 15 分钟闲置自动回收的 `Serena`**（23 个 LSP 语义工具）；`/healthz` 与 `/healthz?detail=1` 暴露逻辑错误率、分工具耗时与最近 50 条脱敏调用审计。
+    - `shell_run`：持久 ConPTY（移除 `PSReadLine` + UTF-8 Base64 点源单行执行，多行/引号/here-string/局部变量零回显零丢行）+ `$LASTEXITCODE=$null` 安全兼容 + PowerShell `[Diagnostics.Stopwatch]` 精确计时 + 双缓冲增量 ANSI 清洗（含 `[78=>]` 序列，O(chunk) 与 2 MB 滚动轮询偏移完全对齐）+ `raw_stdin=True` 交互式 REPL（双分支回显剥离）+ 无锁零假超时 `interrupt=True` Ctrl+C 与 `close=True` 句柄零泄漏释放会话 + 活跃命令 `busy=True` 防串扰 + `Set-Location` 严格校验 + MCP `report_progress` 长命令心跳 + 通用凭据自动脱敏（`redact_secrets=True`）+ RTK 风格 `compact=True` 输出降噪 + 30 分钟闲置 GC；
+    - `read_file`：行号分页 + >1 MB 流式切片防 OOM + UTF-16 LE/BE BOM 无损支持 + `start_line < 0` 反向 tail + `outline=True` `<5 ms` AST/正则/Markdown 代码大纲 + `paths=[...]` `asyncio.gather` 真并发批量读（单文件异常隔离 + 注水法预算再分配）+ 8 KB 二进制嗅探拦截 + `.secrets/`（含 `\\?\` 扩展路径）与 `~/.ssh` 只读硬防护 + 输出凭据自动脱敏 + 递归目录树（附带 `git status`/提交/文档索引）+ 分页 `.pdf`/`.docx`/`.xlsx`（支持 `#Sheet!A1:D50` 锚点区间）抽取；
+    - `write_or_edit_file`：原子 `os.replace` 写入（含 Windows `PermissionError` 指数退避重试）+ `mode="mkdir"` / `mode="move"`（`destination` 参数）+ 原生 `.xlsx` / `.xlsx#Sheet!A1:C5` 单元格区间写入 + `.secrets/` 与高危目录（`~/.ssh`/`System32`/`SysWOW64`）写保护 + LF/CRLF 与 UTF-8/UTF-16 BOM 原样保留（含 CRLF-safe `append`）+ 精确/缩进自适应空白容错匹配瀑布 + 原子批改 `edits` + CAS 并发告警/`strict_cas=True` 硬拦截 + 20 步 `mode="undo"` 一键回滚 + 3 行 unified diff 与零落盘 `.py`/`.json`/`.toml`/`.yaml`/`.js`/`.ps1`（UTF-8）AST 语法校验；
+    - `search_files`：`rg`/`fd`/Python 三引擎统一支持 `ignore_case`、`context_lines=0..10`、动态 `--max-count`、`glob`、`include_hidden=True` 与 `literal=True`（入口强制拦截 `.secrets` 且后置排除防 `--glob` 覆盖 + 凭据自动脱敏）；
+    - `read_image_fast`：全异步双模 WebP + 短链读图（支持文件/`clipboard`/`screen`/`crop`/`all_screens` + `.secrets` 拦截 + 损坏图片容错）。
+  - **3 个声明式子系统路由元工具**（`search`、`get_schema`、`call_subtool`）：子工具元数据常驻内存缓存（53 子工具，`get_schema` 实测 ~8 ms）；`call_subtool` 支持单工具调用与 `steps=[...]` 单次 RTT 本地多步管线（支持 `{"sleep_ms": N}` 等待步、`$steps[i].json.a.b[0]` / `$steps[i].re(pattern)` / `$prev.*` 防二次注入变量传递与每步 `report_progress`）；收纳启动并发预热的裁剪版 `codex-browser`（65 → 16，含 `codex_user_tabs` / `codex_claim_tab` / `codex_finalize` 完整标签接管释放闭环，后台静默不抢焦点）、后台静默全预热的 `codex-cua`（14）以及 **零唤醒懒加载 + 自动 `session` 注入 + 15 分钟闲置自动回收的 `Serena`**（23 个 LSP 语义工具）；新增 `_OriginGuardASGI` 防 DNS Rebinding、`/healthz?detail=1` 匿名隐私隔离与脱敏持久化审计日志 `logs/audit.jsonl`（10 MB × 3 轮转）。
   - **会话与注解规范**：保留默认 Stateful Streamable HTTP 并配置 `session_idle_timeout=1800s` 自动回收闲置会话；全部 5 个只读工具（`read_file`、`search_files`、`read_image_fast`、`search`、`get_schema`）均已标注标准 MCP `ToolAnnotations(readOnlyHint=True, destructiveHint=False)`。
 - **零黑框 + 零孤儿常驻运行**：全部后台任务通过 `pythonw.exe`（GUI 子系统）+ 全局子进程 `CREATE_NO_WINDOW` / `stdin=DEVNULL` 补丁 + 公共 Win32 `KILL_ON_JOB_CLOSE` Job Object（`gateway/win_job.py`）托管，强杀网关 100% 同步回收全部子进程，日志 10 MB 自动轮转。
 
@@ -55,7 +55,8 @@ D:\projects\lzx-remote-mcp\
 │   └── server.py                    # 主入口、53 子工具缓存、steps 变量管线、8 工具全量活跃度与 /healthz RSS/调用遥测
 ├── tests/
 │   ├── test_v7_unit.py              # V7 核心逻辑本地单元测试套件（8/8 PASS）
-│   └── test_v8_unit.py              # V8 核心逻辑本地单元测试套件（8/8 PASS）
+│   ├── test_v8_unit.py              # V8 核心逻辑本地单元测试套件（8/8 PASS）
+│   └── test_v9_deep_sim.py          # V9 安全/并发/边界与真机审计回归测试套件（15/15 PASS）
 ├── scripts/                         # 运维、自启与端到端验收脚本
 │   ├── install-autostart.ps1        # 注册无窗口 pythonw 计划任务（开机/登录自启）
 │   ├── uninstall-autostart.ps1      # 卸载计划任务
@@ -70,5 +71,5 @@ D:\projects\lzx-remote-mcp\
 - **查看运行状态与证书有效期**：双击 `scripts\status.cmd` 或终端运行 `.\scripts\status.ps1`。
 - **复制 OAuth 授权口令（不回显）**：运行 `.\scripts\status.cmd -CopyPasscode`（或 `.\scripts\status.ps1 -CopyPasscode`）。
 - **Gemini 网页端接入**：打开 `https://gemini.google.com` → **Settings → Connected Apps → Custom apps**，填入 `https://lzx-mcp-hk.duckdns.org/mcp`，在授权确认页粘贴口令批准即可。
-- **公网全链路自检**：运行 `.\gateway\.venv\Scripts\python.exe .\scripts\e2e_verify.py`（23/23 项）。
-- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（16/16 项，0 警告）。
+- **公网全链路自检**：运行 `.\gateway\.venv\Scripts\python.exe .\scripts\e2e_verify.py`（24/24 项）。
+- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（31/31 项，0 警告）。

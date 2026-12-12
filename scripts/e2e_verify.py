@@ -744,6 +744,45 @@ async def main() -> None:
             _shutil_v8.rmtree(v8_dir, ignore_errors=True)
         print("[PASS] 5e. V8 regression: mkdir/move, .xlsx range write/read, .ps1 AST verify & sleep_ms pipeline OK")
 
+        # V9 regression: .secrets extended-path & search_files guard, bad cwd rejection, invalid sleep_ms handling, corrupt image guard
+        r_s_sec = await client.call_tool(
+            "search_files",
+            {"root": r"D:\projects\lzx-remote-mcp\.secrets\secrets.json", "pattern": "admin_passcode", "mode": "content"},
+        )
+        d_s_sec = json.loads(r_s_sec.content[0].text)
+        assert not d_s_sec["ok"] and ".secrets" in d_s_sec.get("error", ""), f"V9 search_files .secrets guard failed: {d_s_sec}"
+
+        r_ext_sec = await client.call_tool(
+            "read_file",
+            {"path": r"\\?\D:\projects\lzx-remote-mcp\.secrets\secrets.json"},
+        )
+        d_ext_sec = json.loads(r_ext_sec.content[0].text)
+        assert not d_ext_sec["ok"] and ".secrets" in d_ext_sec.get("error", ""), f"V9 extended-path .secrets guard failed: {d_ext_sec}"
+
+        r_bad_cwd = await client.call_tool(
+            "shell_run",
+            {"command": "Write-Output SHOULD_NOT_RUN", "session": "e2e_v9", "cwd": r"D:\nonexistent_v9_e2e_dir"},
+        )
+        d_bad_cwd = json.loads(r_bad_cwd.content[0].text)
+        assert not d_bad_cwd["ok"] and "SHOULD_NOT_RUN" not in d_bad_cwd.get("output", ""), f"V9 bad cwd not rejected: {d_bad_cwd}"
+        await client.call_tool("shell_run", {"command": "", "session": "e2e_v9", "close": True})
+
+        r_bad_sleep = await client.call_tool(
+            "call_subtool",
+            {"steps": [{"sleep_ms": "not_an_int"}], "stop_on_error": True},
+            raise_on_error=False,
+        )
+        d_bad_sleep = json.loads(r_bad_sleep.content[0].text)
+        assert not d_bad_sleep["ok"] and d_bad_sleep["results"][0]["ok"] is False, f"V9 bad sleep_ms failed: {d_bad_sleep}"
+
+        r_bad_img = await client.call_tool(
+            "read_image_fast",
+            {"path": r"D:\projects\lzx-remote-mcp\README.md"},
+            raise_on_error=False,
+        )
+        assert r_bad_img.is_error, f"V9 corrupt/non-image guard failed: {r_bad_img}"
+        print("[PASS] 5f. V9 regression: .secrets search/extended-path guard, bad cwd, invalid sleep_ms & corrupt image OK")
+
     # P3-1 / V5 P3-3 / V6 P1-2 / V7 P2-3 / V8: Verify enhanced /healthz & /healthz?detail=1 fields
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as hc:
         rh = await hc.get("/healthz")
@@ -769,12 +808,29 @@ async def main() -> None:
             and "core_tools" in hz
             and hz["serena"]["session_ready"] is True
         ), f"V8 /healthz incomplete: {hz}"
-        rh_det = await hc.get("/healthz?detail=1")
+        # Verify /healthz?detail=1 privacy boundary (P0-3) & Origin DNS-Rebinding guard (V10)
+        rh_bad_origin = await hc.get("/healthz", headers={"Origin": "https://evil.example.com"})
+        assert rh_bad_origin.status_code == 403, f"V10 Origin guard did not block evil origin: {rh_bad_origin.status_code}"
+
+        rh_anon = await hc.get("/healthz?detail=1", headers={"X-Forwarded-For": "203.0.113.9"})
+        assert rh_anon.status_code == 200
+        hz_anon = rh_anon.json()
+        assert hz_anon.get("detail_restricted") is True and "recent_calls" not in hz_anon, (
+            f"V9 /healthz?detail=1 leaked recent_calls to anonymous forwarded caller: {hz_anon}"
+        )
+        rh_det = await hc.get("/healthz?detail=1", headers={"Authorization": f"Bearer {access_token}"})
         assert rh_det.status_code == 200
         hz_det = rh_det.json()
-        assert isinstance(hz_det.get("recent_calls"), list) and len(hz_det["recent_calls"]) > 0, f"V8 /healthz?detail=1 missing recent_calls: {hz_det}"
+        assert isinstance(hz_det.get("recent_calls"), list) and len(hz_det["recent_calls"]) > 0, (
+            f"V9 authenticated /healthz?detail=1 missing recent_calls: {hz_det}"
+        )
+        audit_file = Path(r"D:\projects\lzx-remote-mcp\logs\audit.jsonl")
+        assert audit_file.exists() and audit_file.stat().st_size > 0, "V10 logs/audit.jsonl was not written"
+        last_audit_line = audit_file.read_text(encoding="utf-8").strip().splitlines()[-1]
+        last_audit = json.loads(last_audit_line)
+        assert "ts_iso" in last_audit and "tool" in last_audit, f"Invalid audit.jsonl entry: {last_audit}"
         print(
-            f"[PASS] 6. V8 /healthz & ?detail=1 enhanced: uptime={hz['uptime_sec']}s, rss={hz['process_rss_mb']}MB, "
+            f"[PASS] 6. V9 /healthz & ?detail=1 enhanced (privacy-guarded): uptime={hz['uptime_sec']}s, rss={hz['process_rss_mb']}MB, "
             f"tool_calls={hz['tool_calls_total']}, logical_errors={hz['tool_errors_total']}, "
             f"cached_subtools={hz['cached_subtools']}, cua_warmed={hz['cua_warmed']} ({hz.get('cua_warmup_ms')}ms), "
             f"browser_warmed={hz['browser_warmed']} ({hz.get('browser_warmup_ms')}ms), "

@@ -9,7 +9,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from winpty import PtyProcess
 
@@ -20,7 +20,7 @@ ANSI_ESCAPE_RE = re.compile(
     r"\][^\x07\x1B]*(?:\x07|\x1B\\)"  # OSC sequences (window title, hyperlinks, etc.)
     r"|\[[0-?]*[ -/]*[@-~]"           # CSI sequences
     r"|[()][0-2AB]"                   # Character set selection
-    r"|[@-Z\\-_]"                     # 2-byte Fe/Fp sequences
+    r"|[78=>@-Z\\-_]"                 # 2-byte Fe/Fp + DECSC/DECRC/DECKPAM/DECKPNM sequences
     r")"
 )
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -468,6 +468,7 @@ class ConPTYShellPool:
         raw_stdin: bool = False,
         max_output_chars: int = 16000,
         compact: bool = True,
+        on_progress: Callable[[float, float, str], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         if close:
             async with self._pool_lock:
@@ -535,6 +536,9 @@ class ConPTYShellPool:
                 while time.perf_counter() < deadline:
                     if sess._closed or not sess.proc.isalive():
                         break
+                    if sess._interrupted_event.is_set():
+                        sess._interrupted_event.clear()
+                        break
                     chunk = sess.drain_buffer()
                     if chunk:
                         raw_delta += chunk
@@ -596,6 +600,19 @@ class ConPTYShellPool:
                     while True:
                         if sess._closed or not sess.proc.isalive():
                             break
+                        if sess._interrupted_event.is_set():
+                            sess._interrupted_event.clear()
+                            sess.clear_active()
+                            return {
+                                "ok": False,
+                                "session": session,
+                                "interrupted": True,
+                                "running": False,
+                                "cwd": sess.cwd,
+                                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                                "truncated": False,
+                                "output": "",
+                            }
                         chunk = sess.drain_buffer()
                         if chunk:
                             sess.append_active_captured(chunk)
@@ -664,6 +681,21 @@ class ConPTYShellPool:
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                 }
 
+            if sess.active_token and sess.proc.isalive():
+                return {
+                    "ok": False,
+                    "session": session,
+                    "busy": True,
+                    "still_running": True,
+                    "cwd": sess.cwd,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                    "error": (
+                        f"Session '{session}' still has an active command running. "
+                        f"Call shell_run(command='', session='{session}') to poll, "
+                        f"raw_stdin=True to send input, interrupt=True to Ctrl+C, or reset=True to restart."
+                    ),
+                }
+
             sess.clear_active()
             sess._interrupted_event.clear()
             sess.drain_buffer()
@@ -674,15 +706,18 @@ class ConPTYShellPool:
             eol_marker = f"__LZX_EOL_{token}__"
 
             user_b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
-            wrapper_lines = ["$global:LASTEXITCODE = 0", "$__lzx_rc = 1"]
+            wrapper_lines = [
+                "$global:LASTEXITCODE = 0",
+                "$__lzx_rc = 1",
+                f"Write-Output ('__LZX_START_' + '{token}__')",
+                "$__lzx_sw = [Diagnostics.Stopwatch]::StartNew()",
+                "try {",
+            ]
             if cwd:
                 escaped_cwd = cwd.replace("'", "''")
-                wrapper_lines.append(f"Set-Location -LiteralPath '{escaped_cwd}'")
+                wrapper_lines.append(f"  Set-Location -LiteralPath '{escaped_cwd}' -ErrorAction Stop")
             wrapper_lines.extend(
                 [
-                    f"Write-Output ('__LZX_START_' + '{token}__')",
-                    "$__lzx_sw = [Diagnostics.Stopwatch]::StartNew()",
-                    "try {",
                     f"  . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{user_b64}'))))",
                     "  $__lzx_ok = $?",
                     "  $__lzx_rc = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { [int]$LASTEXITCODE } elseif ($__lzx_ok) { 0 } else { 1 }",
@@ -714,9 +749,23 @@ class ConPTYShellPool:
             sess.active_started_at = t0
             sess.active_compact = compact
 
+            last_progress_at = t0 + 3.0  # first progress heartbeat after 3s, then every 2s
             while time.perf_counter() < deadline:
                 if sess._closed or not sess.proc.isalive():
                     break
+                if on_progress is not None:
+                    now_p = time.perf_counter()
+                    if now_p >= last_progress_at:
+                        elapsed_s = round(now_p - t0, 1)
+                        try:
+                            await on_progress(
+                                min(elapsed_s, timeout_sec),
+                                timeout_sec,
+                                f"Running in session '{session}' ({elapsed_s:.0f}s / {timeout_sec:.0f}s)...",
+                            )
+                        except Exception:
+                            pass
+                        last_progress_at = now_p + 2.0
                 if sess._interrupted_event.is_set():
                     await asyncio.sleep(0.20)
                     trailing = sess.drain_buffer()
@@ -776,6 +825,20 @@ class ConPTYShellPool:
             after_start_final = sess.get_active_after_start()
             partial_raw = after_start_final.strip()
             partial, truncated = truncate_output(partial_raw, max_output_chars)
+            if sess._closed or not sess.proc.isalive():
+                sess.clear_active()
+                return {
+                    "ok": False,
+                    "session": session,
+                    "timed_out": False,
+                    "exited": True,
+                    "still_running": False,
+                    "cwd": sess.cwd,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                    "truncated": truncated,
+                    "output": partial,
+                    "hint": f"Shell session '{session}' exited or was closed during execution. Next call will automatically spawn a fresh session.",
+                }
             sess.active_polled_clean_offset = len(after_start_final)
             return {
                 "ok": False,

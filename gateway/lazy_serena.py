@@ -204,7 +204,8 @@ class LazySerenaManager:
                 if attempt == 0:
                     log.warning("Serena call '%s' failed (%s); resetting subprocess and retrying once...", tool_name, exc)
                     async with self._lock:
-                        await self._shutdown_locked(reclaimed=False)
+                        if self._client is client:
+                            await self._shutdown_locked(reclaimed=False)
                     continue
                 raise
             finally:
