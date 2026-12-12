@@ -52,3 +52,19 @@
 | `get_schema`（内存缓存命中） | **208.8 ms（含公网 RTT）** | 53 子工具全量内存缓存 |
 | `call_subtool` CUA 变量传递 / 2 步 CUA+Browser 管线 | **73.1 ms / 450.3 ms** | 单次 RTT 串联多步子工具调用 |
 | 重启后 `/healthz` 实时遥测 | **RSS `101.4 MB`，`conpty_active=0`** | `gateway.server` / `tunnel_supervisor` / `ssh.exe` 均 1 实例，孤儿 `0` |
+
+## 5. V11 生产实测与主动看门狗验证基线（2026-12-12 20:55–21:08）
+
+采集入口：`https://lzx-mcp-hk.duckdns.org/mcp`（公网 HTTPS 全链路，本地单测 **43/43 PASS** + 公网 E2E **24/24 PASS**）。
+
+| 测试项 | 实测结果 | 说明 |
+| :--- | :--- | :--- |
+| 本地单元测试（`tests/` 全量） | **43/43 PASS（48.51 s）** | `test_v7_unit` (8) + `test_v8_unit` (20) + `test_v9_deep_sim` (15)，零日志污染 |
+| 公网全链路 E2E（`scripts/e2e_verify.py`） | **24/24 PASS（39.36 s）** | 覆盖 OAuth/ConPTY/文件/看图/Browser/CUA/Serena/V6–V9 回归与 `/healthz` |
+| `read_image_fast(screen, crop=[0,0,800,500])` | **26.8 KB WebP（编码 21.3 ms + 上传 215.1 ms）** | 1171.9 KB 原图压至 26.8 KB，直连图床短链 HTTP 200 |
+| `browser_*` 3 步 / 4 步变量管线 | **279.9 ms / 323.2 ms** | 单 RTT 完成 `create_tab` → `sleep_ms` → `$steps[0].re(...)` / `$prev.num` → `evaluate` → `close_tab` |
+| `desktop_*` 2 步管线（热态） | **60.0 ms** | `$prev.json.windows[0].id` 原生整数传参；长闲置唤醒后后台异步再预热 |
+| `serena_*` 2 步 LSP 管线（冷启） | **6.28 s** | 自动拉起 Serena、注入 `session`、激活项目并解析 `gateway/win_job.py` 符号 |
+| `get_schema`（内存缓存） | **11.0 ms** | 53 子工具常驻内存缓存 |
+| 隧道主动看门狗实战自愈（21:08） | **2s 自动重连恢复** | 真实捕获假活 `ssh.exe`（PID 5288），连续 2 次探测失败后自动强杀并重连成功 |
+| 重启后 `/healthz` 实时遥测 | **RSS `18.2 MB`，`conpty_active=0`** | `gateway.server` / `tunnel_supervisor` / `ssh.exe` 均 1 实例，孤儿 `0` |

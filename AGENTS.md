@@ -6,16 +6,11 @@
 
 - **项目目标**：在 Windows 11 主机（LZX）与自有香港 VPS（`zgo-hk`，`38.175.199.237`）上构建**零域名、零编译、低延迟、图片提速 30–200 倍、本地 Agent 级操控体验**的自托管 Remote MCP 体系，完整替代商业版 Desktop Commander Remote MCP。
 - **文档体系索引**：
-  - `docs/ARCHITECTURE_V2.md`：最终定版完整技术架构（v2.1，与 Google Doc《LZX 自托管最强 Remote MCP 架构与部署方案》同步）。
-  - `docs/BENCHMARKS_2026-12-12.md`：LZX 本机、三台 VPS 与真实图片压缩的实测基线数据。
-  - `docs/DEPLOYMENT_RUNBOOK.md`：`zgo-hk` 与 LZX 分步部署、守护进程托管、验收与回滚操作手册。
-  - `docs/PROGRESS.md`：当前阶段进度、已完成项与下一步待办。
-  - `docs/OPTIMIZATION_ROADMAP_V3.md`：V3 深度体检 Bug 清单、开源方案调研取长补短与优化路线图（已归档落地）。
-  - `docs/OPTIMIZATION_ROADMAP_V4.md`：V3 真机全量审计暴露的 P0/P1 缺陷、与 Desktop Commander v0.3.5 实测对比及 V4 媲美本地 Agent 极致优化路线图（已归档落地）。
-  - `docs/OPTIMIZATION_ROADMAP_V5.md`：V4 真机深度审计与源码逐行体检暴露的 P0–P3 缺陷、与 Desktop Commander v0.3.5 全面对比及 V5 终极优化方案（已归档落地）。
-  - `docs/OPTIMIZATION_ROADMAP_V6.md`：V5 真机深度审计与源码体检暴露的 P0–P2 缺陷、与 Desktop Commander v0.3.5 最新并测对比及 V6 极致优化路线图（已归档落地）。
-  - `docs/OPTIMIZATION_ROADMAP_V7.md`：V6 源码深度审计暴露的 P0–P2 缺陷、与 Desktop Commander v0.3.5 全面对比及 V7 并发/安全/观测性全量加固报告（已归档落地）。
-  - `docs/OPTIMIZATION_ROADMAP_V8.md`：V7 深度审计与 DC v0.3.5 全面对比及 V8 ConPTY 双缓冲/OAuth 全异步/原生 `.xlsx` 写/双预热/调用审计升级报告（已归档落地）。
+  - `docs/ARCHITECTURE_V2.md`：当前生产落地架构文档（V11 生产版，与 Google Doc《LZX 自托管最强 Remote MCP 架构与部署方案》同步）。
+  - `docs/BENCHMARKS_2026-12-12.md`：LZX 本机、三台 VPS、真实图片压缩与最新 V11 生产全链路实测基线。
+  - `docs/DEPLOYMENT_RUNBOOK.md`：`zgo-hk` 与 LZX 分步部署、无窗口守护与主动看门狗、验收与回滚操作手册。
+  - `docs/PROGRESS.md`：当前运行态总览、里程碑进度与历次全量验收记录。
+  - `docs/archive/OPTIMIZATION_ROADMAP_V3.md` ～ `V8.md`：历史 V3–V8 深度审计与优化路线图归档（均已闭环）。
   - `configs/`：服务端与客户端配置模板（不含明文密钥）。
 
 ## 2. 不可违背的架构红线（Hard Constraints）
