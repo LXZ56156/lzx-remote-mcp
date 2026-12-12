@@ -25,6 +25,23 @@ ANSI_ESCAPE_RE = re.compile(
 )
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 RESIDUAL_OSC_TITLE_RE = re.compile(r"(?m)^0;[^\n]*(?:pwsh|powershell)(?:\.exe)?[^\n]*\n?", re.IGNORECASE)
+_INTERNAL_START_SENTINEL_RE = re.compile(r"__LZX_START_[0-9a-f]+__\n?")
+_INTERNAL_END_SENTINEL_RE = re.compile(
+    r"__LZX_END_([0-9a-f]+)__:(-?\d*):(\d+):(.*?):__LZX_EOL_\1__\n?",
+    re.DOTALL,
+)
+
+
+def _strip_internal_sentinels(text: str) -> tuple[str, str | None]:
+    """Strip internal ConPTY start/end markers and return (cleaned_text, last_parsed_cwd)."""
+    parsed_cwd: str | None = None
+    for m in _INTERNAL_END_SENTINEL_RE.finditer(text):
+        cand = m.group(4).replace("\n", "").strip()
+        if cand:
+            parsed_cwd = cand
+    cleaned = _INTERNAL_END_SENTINEL_RE.sub("", text)
+    cleaned = _INTERNAL_START_SENTINEL_RE.sub("", cleaned)
+    return cleaned.strip(), parsed_cwd
 
 # High-risk destructive command guardrails (read-only sc/netsh/reg query remain allowed)
 DENIED_COMMAND_PATTERNS = [
@@ -416,6 +433,7 @@ class ConPTYShellPool:
         init_script = "\n".join(
             [
                 "Remove-Module PSReadLine -ErrorAction SilentlyContinue",
+                "$ProgressPreference = 'SilentlyContinue'",
                 "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
                 "$OutputEncoding = [System.Text.Encoding]::UTF8",
@@ -507,7 +525,10 @@ class ConPTYShellPool:
                 sess.proc.write("\x03")
                 sess.clear_active()
                 await asyncio.sleep(0.25)
-                drained = strip_ansi(sess.drain_buffer()).strip()
+                drained_raw = strip_ansi(sess.drain_buffer())
+                drained, parsed_cwd = _strip_internal_sentinels(drained_raw)
+                if parsed_cwd:
+                    sess.cwd = parsed_cwd
                 out_text, truncated = truncate_output(drained, max_output_chars)
                 return {
                     "ok": True,

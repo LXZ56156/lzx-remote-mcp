@@ -166,6 +166,35 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             await pool.run("", session="ut_v8_int", close=True)
             pool.close_all()
 
+    async def test_interrupt_strips_internal_sentinels_and_silences_progress(self) -> None:
+        from gateway.shell_pool import _strip_internal_sentinels
+
+        sample = (
+            "__LZX_START_deadbeef__\n"
+            "after_sleep\n"
+            "__LZX_END_92a567834084__:0:30032:D:\\projects\\lzx-remote-mcp:__LZX_EOL_92a567834084__\n"
+        )
+        cleaned, parsed_cwd = _strip_internal_sentinels(sample)
+        self.assertEqual(cleaned, "after_sleep")
+        self.assertEqual(parsed_cwd, r"D:\projects\lzx-remote-mcp")
+
+        pool = ConPTYShellPool()
+        try:
+            r_pref = await pool.run("Write-Output $ProgressPreference", session="ut_v8_sent", timeout_sec=10.0)
+            self.assertTrue(r_pref["ok"])
+            self.assertEqual(r_pref["output"].strip(), "SilentlyContinue")
+
+            r_to = await pool.run("Start-Sleep -Seconds 2; Write-Output 'done_before_int'", session="ut_v8_sent", timeout_sec=1.0)
+            self.assertTrue(r_to.get("timed_out"))
+            await asyncio.sleep(1.5)
+            r_int = await pool.run("", session="ut_v8_sent", interrupt=True)
+            self.assertTrue(r_int["ok"])
+            self.assertNotIn("__LZX_END_", r_int.get("output", ""))
+            self.assertNotIn("__LZX_EOL_", r_int.get("output", ""))
+        finally:
+            await pool.run("", session="ut_v8_sent", close=True)
+            pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

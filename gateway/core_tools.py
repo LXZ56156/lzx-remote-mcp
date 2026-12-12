@@ -1190,7 +1190,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         to an interactive REPL/prompt (e.g. python -i, gdb, ssh, y/n), interrupt=True to send Ctrl+C
         without losing cwd/venv, close=True to terminate and free the session without respawning,
         reset=True to restart the session, or compact=False for verbatim raw output.
-        High-confidence secrets/tokens in output are automatically redacted unless redact_secrets=False."""
+        Pass redact_secrets=True to redact high-confidence secrets/tokens in output (default False)."""
         async def _on_progress(progress: float, total: float, message: str) -> None:
             if ctx is not None:
                 try:
@@ -1402,7 +1402,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         .git/node_modules/.venv/__pycache__/.secrets and includes git status + recent commits + docs_present),
         and paginated rich document extraction (.pdf pages, .docx blocks, .xlsx rows or '#Sheet!A1:D50' ranges).
         For images (.png/.jpg/.webp), call read_image_fast instead.
-        High-confidence secrets/private keys are auto-redacted unless redact_secrets=False."""
+        Pass redact_secrets=True to redact high-confidence secrets/private keys in output (default False)."""
         def _maybe_redact_item(item_res: dict[str, Any]) -> dict[str, Any]:
             if redact_secrets and isinstance(item_res.get("content"), str) and item_res["content"]:
                 redacted, n_red = redact_secrets_text(item_res["content"])

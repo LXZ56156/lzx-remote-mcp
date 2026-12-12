@@ -49,9 +49,24 @@ try {
     Write-Host "[2] Public HTTPS /healthz (https://lzx-mcp-hk.duckdns.org/healthz):" -ForegroundColor Yellow
     try {
       $sw = [System.Diagnostics.Stopwatch]::StartNew()
-      $h = Invoke-RestMethod -Uri "https://lzx-mcp-hk.duckdns.org/healthz" -TimeoutSec 8
+      $h = $null
+      $healthSource = "public HTTPS"
+      try {
+        $h = Invoke-RestMethod -Uri "https://lzx-mcp-hk.duckdns.org/healthz" -TimeoutSec 6
+      } catch {
+        # Fallback 1: bypass system proxy via curl.exe direct --resolve to zgo-hk
+        $rawHealth = & curl.exe --noproxy "*" --resolve "lzx-mcp-hk.duckdns.org:443:38.175.199.237" -fsS --max-time 5 "https://lzx-mcp-hk.duckdns.org/healthz" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $rawHealth) {
+          $h = $rawHealth | ConvertFrom-Json
+          $healthSource = "public HTTPS (direct IP)"
+        } else {
+          # Fallback 2: local gateway /healthz when local ISP/proxy hairpin blocks duckdns.org SNI
+          $h = Invoke-RestMethod -Uri "http://127.0.0.1:8765/healthz" -TimeoutSec 5
+          $healthSource = "local 127.0.0.1:8765 fallback (public SNI/proxy unreachable from LZX)"
+        }
+      }
       $sw.Stop()
-      Write-Host "  Status: OK ($($sw.ElapsedMilliseconds)ms)" -ForegroundColor Green
+      Write-Host "  Status: OK ($($sw.ElapsedMilliseconds)ms, via $healthSource)" -ForegroundColor Green
       if ($null -ne $h.uptime_sec -or $null -ne $h.process_rss_mb) {
         $upStr = if ($null -ne $h.uptime_sec) { "$($h.uptime_sec)s" } else { "n/a" }
         $rssStr = if ($null -ne $h.process_rss_mb) { "$($h.process_rss_mb) MB" } else { "n/a" }
@@ -84,9 +99,20 @@ try {
 
     Write-Host "`n[3] TLS Certificate Expiry (lzx-mcp-hk.duckdns.org:443):" -ForegroundColor Yellow
     try {
-      $tcp = [System.Net.Sockets.TcpClient]::new("lzx-mcp-hk.duckdns.org", 443)
-      $ssl = [System.Net.Security.SslStream]::new($tcp.GetStream(), $false)
-      $ssl.AuthenticateAsClient("lzx-mcp-hk.duckdns.org")
+      $tcp = $null
+      $ssl = $null
+      try {
+        $tcp = [System.Net.Sockets.TcpClient]::new("lzx-mcp-hk.duckdns.org", 443)
+        $ssl = [System.Net.Security.SslStream]::new($tcp.GetStream(), $false)
+        $ssl.AuthenticateAsClient("lzx-mcp-hk.duckdns.org")
+      } catch {
+        if ($ssl) { $ssl.Dispose() }
+        if ($tcp) { $tcp.Dispose() }
+        # Fallback: direct connect to zgo-hk IP with SNI to bypass local proxy/Fake-IP
+        $tcp = [System.Net.Sockets.TcpClient]::new("38.175.199.237", 443)
+        $ssl = [System.Net.Security.SslStream]::new($tcp.GetStream(), $false)
+        $ssl.AuthenticateAsClient("lzx-mcp-hk.duckdns.org")
+      }
       $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($ssl.RemoteCertificate)
       $daysLeft = [Math]::Round(($cert.NotAfter - (Get-Date)).TotalDays, 2)
       Write-Host "  Issuer: $($cert.Issuer)"
