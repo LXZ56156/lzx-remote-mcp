@@ -33,10 +33,10 @@
    - 工具 Schema 静态缓存于 `configs/lzx/serena-tools-cache.json`（`--context claude-code --agent-interface tools` 保留 23 个 LSP 语义工具），支持**零唤醒发现 + 按需懒启动 + 15 分钟（900s）闲置自动回收**。
 3. **无窗口后台常驻托管（彻底消除黑框）**：
    - 运行 `.\scripts\install-autostart.ps1` 注册两个用户态计划任务（保留交互桌面与 Edge 会话权限，登录自启 + 崩溃重启）：
-     - `LZX-RemoteMCP-Gateway`：`gateway\.venv\Scripts\pythonw.exe -m gateway.server`（内置全局子进程 `CREATE_NO_WINDOW` 补丁、Stateful Streamable HTTP `session_idle_timeout=1800s`、ConPTY 30 分钟闲置 GC、10 MB `RotatingFileHandler` 与 `lifespan` 优雅关闭）。
+     - `LZX-RemoteMCP-Gateway`：`gateway\.venv\Scripts\pythonw.exe -m gateway.server`（内置全局子进程 `CREATE_NO_WINDOW` 补丁、Stateful Streamable HTTP `session_idle_timeout=1800s`、`uvicorn` `timeout_keep_alive=120s` 防止与 Caddy `keepalive 90s` 竞态 502、ConPTY 30 分钟闲置 GC、`main()` 按需挂载 10 MB `RotatingFileHandler` 与 `lifespan` 优雅关闭）。
      - `LZX-RemoteMCP-Tunnel`：`gateway\.venv\Scripts\pythonw.exe scripts\tunnel_supervisor.pyw`（无窗口托管 Windows 原生 `ssh.exe -R 127.0.0.1:18080:127.0.0.1:8765 zgo-hk`，内置 2s→15s 指数退避、检测到 `18080` 端口转发失败时首次退避 ≥5s 与 10 MB 日志轮转）。
 4. **日常运维与状态自检**：
-   - 运行 `.\scripts\status.cmd`（可双击不闪退）或 `.\scripts\status.ps1` 查看计划任务、公网 `/healthz`（含 `cached_subtools`、ConPTY 活跃会话数、`Serena` 运行态与 `session_ready`）及 TLS 证书剩余天数。
+   - 运行 `.\scripts\status.cmd`（可双击不闪退）或 `.\scripts\status.ps1` 查看计划任务、公网 `/healthz`（直连受阻时自动回退直连 IP 与本地 `127.0.0.1:8765`，含 `cached_subtools`、ConPTY 活跃会话数、`Serena` 运行态与 `session_ready`）及 TLS 证书剩余天数（直连 SNI 受阻时自动回退 `ssh zgo-hk` 查询本地 Caddy 证书）。
    - 运行 `.\scripts\status.cmd -CopyPasscode` 安全复制 `admin_passcode` 到剪贴板（不回显到终端）。
 
 ## 阶段 3：接入 Gemini 网页端与端到端验收

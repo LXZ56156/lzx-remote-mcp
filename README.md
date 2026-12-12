@@ -15,7 +15,7 @@
     - `search_files`：`rg`/`fd`/Python 三引擎统一支持 `ignore_case`、`context_lines=0..10`、动态 `--max-count`、`glob`、`include_hidden=True` 与 `literal=True`；
     - `read_image_fast`：全异步双模 WebP + 短链读图（支持文件/`clipboard`/`screen`/`crop`/`all_screens` + 损坏图片容错）。
   - **3 个声明式子系统路由元工具**（`search`、`get_schema`、`call_subtool`）：子工具元数据常驻内存缓存（53 子工具，`get_schema` 实测 ~8 ms）；`call_subtool` 支持单工具调用与 `steps=[...]` 单次 RTT 本地多步管线（支持 `{"sleep_ms": N}` 等待步、`$steps[i].json.a.b[0]` / `$steps[i].re(pattern)` / `$prev.*` 防二次注入变量传递与每步 `report_progress`）；收纳启动并发预热的裁剪版 `codex-browser`（65 → 16，含 `codex_user_tabs` / `codex_claim_tab` / `codex_finalize` 完整标签接管释放闭环，后台静默不抢焦点）、后台静默全预热的 `codex-cua`（14）以及 **零唤醒懒加载 + 自动 `session` 注入 + 15 分钟闲置自动回收的 `Serena`**（23 个 LSP 语义工具）；保留 `/healthz?detail=1` 匿名隐私隔离与脱敏持久化审计日志 `logs/audit.jsonl`（10 MB × 3 轮转）。
-  - **会话与注解规范**：保留默认 Stateful Streamable HTTP 并配置 `session_idle_timeout=1800s` 自动回收闲置会话；全部 5 个只读工具（`read_file`、`search_files`、`read_image_fast`、`search`、`get_schema`）均已标注标准 MCP `ToolAnnotations(readOnlyHint=True, destructiveHint=False)`，其余 3 个执行/写入工具均标注 `destructiveHint=False, openWorldHint=False` 减少不必要中断。
+  - **会话与注解规范**：保留默认 Stateful Streamable HTTP 并配置 `session_idle_timeout=1800s` 自动回收闲置会话、`uvicorn` `timeout_keep_alive=120s`（高于 Caddy 上游 `keepalive 90s`，杜绝跨隧道临界 502），日志 `RotatingFileHandler` 仅在 `main()` 启动时挂载，与本地单元测试完全隔离；全部 5 个只读工具（`read_file`、`search_files`、`read_image_fast`、`search`、`get_schema`）均已标注标准 MCP `ToolAnnotations(readOnlyHint=True, destructiveHint=False)`，其余 3 个执行/写入工具均标注 `destructiveHint=False, openWorldHint=False` 减少不必要中断。
 - **零黑框 + 零孤儿常驻运行**：全部后台任务通过 `pythonw.exe`（GUI 子系统）+ 全局子进程 `CREATE_NO_WINDOW` / `stdin=DEVNULL` 补丁 + 公共 Win32 `KILL_ON_JOB_CLOSE` Job Object（`gateway/win_job.py`）托管，强杀网关 100% 同步回收全部子进程，日志 10 MB 自动轮转。
 
 ## 目录结构
@@ -55,13 +55,13 @@ D:\projects\lzx-remote-mcp\
 │   └── server.py                    # 主入口、53 子工具缓存、steps 变量管线、8 工具全量活跃度与 /healthz RSS/调用遥测
 ├── tests/
 │   ├── test_v7_unit.py              # V7 核心逻辑本地单元测试套件（8/8 PASS）
-│   ├── test_v8_unit.py              # V8 核心逻辑本地单元测试套件（9/9 PASS）
+│   ├── test_v8_unit.py              # V8 核心逻辑与稳定性本地单元测试套件（10/10 PASS）
 │   └── test_v9_deep_sim.py          # V9 安全/并发/边界与真机审计回归测试套件（15/15 PASS）
 ├── scripts/                         # 运维、自启与端到端验收脚本
 │   ├── install-autostart.ps1        # 注册无窗口 pythonw 计划任务（开机/登录自启）
 │   ├── uninstall-autostart.ps1      # 卸载计划任务
 │   ├── tunnel_supervisor.pyw        # 无窗口 OpenSSH 反向隧道守护（指数退避 + 日志轮转）
-│   ├── status.ps1 / status.cmd      # 一键运维体检面板（支持 -CopyPasscode 安全复制口令）
+│   ├── status.ps1 / status.cmd      # 一键运维体检面板（支持 -CopyPasscode、本地健康检查回退与 zgo-hk SSH 证书校验回退）
 │   └── e2e_verify.py                # 公网 HTTPS 全链路自动化验收探针
 └── .secrets/                        # 本地私密凭据与 SQLite OAuth 状态（不入 Git）
 ```
@@ -72,4 +72,4 @@ D:\projects\lzx-remote-mcp\
 - **复制 OAuth 授权口令（不回显）**：运行 `.\scripts\status.cmd -CopyPasscode`（或 `.\scripts\status.ps1 -CopyPasscode`）。
 - **Gemini 网页端接入**：打开 `https://gemini.google.com` → **Settings → Connected Apps → Custom apps**，填入 `https://lzx-mcp-hk.duckdns.org/mcp`，在授权确认页粘贴口令批准即可。
 - **公网全链路自检**：运行 `.\gateway\.venv\Scripts\python.exe .\scripts\e2e_verify.py`（24/24 项）。
-- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（32/32 项，0 警告）。
+- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（33/33 项，0 警告，零污染 `logs/gateway.log`）。
