@@ -405,15 +405,16 @@ def build_gateway() -> FastMCP:
                     combined = combined_full
                     if len(combined) > 6000:
                         combined = combined[:5800] + f"\n... [truncated {len(combined) - 5800} chars]"
-                    step_summaries.append(
-                        {
-                            "step": idx + 1,
-                            "tool_name": s_name,
-                            "ok": not s_is_err,
-                            "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
-                            "output": combined,
-                        }
-                    )
+                    step_summary: dict[str, Any] = {
+                        "step": idx + 1,
+                        "tool_name": s_name,
+                        "ok": not s_is_err,
+                        "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
+                        "output": combined,
+                    }
+                    if isinstance(parsed_json, dict) and parsed_json and _try_parse_json(combined_full) is None:
+                        step_summary["json_keys"] = list(parsed_json.keys())[:12]
+                    step_summaries.append(step_summary)
                     if s_is_err:
                         any_error = True
                         if stop_on_error:

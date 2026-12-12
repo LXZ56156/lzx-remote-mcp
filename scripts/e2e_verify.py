@@ -404,7 +404,7 @@ async def main() -> None:
             img_ms = (time.perf_counter() - t_img) * 1000
             img_blocks = [b for b in r_img.content if getattr(b, "type", "") == "image"]
             txt_blocks = [b.text for b in r_img.content if getattr(b, "type", "") == "text"]
-            assert img_blocks and getattr(img_blocks[0], "mime_type", getattr(img_blocks[0], "mimeType", None)) == "image/webp", "Missing WebP ImageContent"
+            assert img_blocks and getattr(img_blocks[0], "mime_type", None) == "image/webp", "Missing WebP ImageContent"
             webp_kb = len(base64.b64decode(img_blocks[0].data)) / 1024
             assert webp_kb < 150, f"WebP too large: {webp_kb:.1f}KB"
             m_url = re.search(r"https://lzx-mcp-hk\.duckdns\.org/i/([A-Za-z0-9_.-]+\.webp)", "\n".join(txt_blocks))
@@ -442,20 +442,19 @@ async def main() -> None:
         assert d_pipe["ok"] and d_pipe["mode"] == "pipeline" and d_pipe["steps_executed"] == 2, f"P2-1 pipeline failed: {d_pipe}"
         print(f"[PASS] 5a. P2-1 call_subtool(steps=2) pipeline (codex-cua + codex-browser) in {d_pipe['elapsed_ms']}ms")
 
-        # V4 P2-1: variable passing ($prev.json.windows[0].id -> desktop_get_window)
+        # V4 P2-1: variable passing ($prev.json.windows[0].id -> desktop_get_window with native int preservation)
         r_var = await client.call_tool(
             "call_subtool",
             {
                 "steps": [
                     {"tool_name": "desktop_list_windows", "arguments": {}},
-                    {"tool_name": "desktop_get_window", "arguments": {"window_id": "$prev.json.windows[0].id"}},
+                    {"tool_name": "desktop_get_window", "arguments": {"id": "$prev.json.windows[0].id"}},
                 ]
             },
         )
         d_var = json.loads(r_var.content[0].text)
-        assert d_var["steps_executed"] == 2 and d_var["results"][0]["ok"], f"V4 P2-1 var pipeline failed: {d_var}"
-        # Even if desktop_list_windows returned different key schema, verify no template parse crash or check key
-        print(f"[PASS] 5a-v4. V4 P2-1 variable passing pipeline executed (ok={d_var['ok']}, step2_ok={d_var['results'][1]['ok']}, {d_var['elapsed_ms']}ms)")
+        assert d_var["ok"] and d_var["steps_executed"] == 2 and d_var["results"][1]["ok"], f"V4 P2-1 var pipeline failed: {d_var}"
+        print(f"[PASS] 5a-v4. V4 P2-1 variable passing ($prev.json.windows[0].id -> desktop_get_window int) OK in {d_var['elapsed_ms']}ms")
 
         # V4 P1-5: stop_on_error=False with partial success must NOT set MCP is_error=True
         r_part = await client.call_tool(

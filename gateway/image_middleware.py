@@ -49,17 +49,20 @@ class ImagePipeline:
         orig_bytes: int | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
         t0 = time.perf_counter()
-        work = ImageOps.exif_transpose(img)
+        work = img
+        try:
+            if img.getexif().get(274, 1) != 1:
+                work = ImageOps.exif_transpose(img)
+        except Exception:
+            pass
         orig_w, orig_h = work.size
         if work.mode not in ("RGB", "RGBA"):
             work = work.convert("RGB")
         if max(orig_w, orig_h) > max_edge:
-            if work is img:
-                work = img.copy()
-            work.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            work.thumbnail((max_edge, max_edge), Image.Resampling.BILINEAR)
         out_w, out_h = work.size
         buf = io.BytesIO()
-        work.save(buf, format="WEBP", quality=quality, method=4)
+        work.save(buf, format="WEBP", quality=quality, method=1)
         webp_bytes = buf.getvalue()
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
         est_orig = orig_bytes if orig_bytes is not None else (orig_w * orig_h * (4 if work.mode == "RGBA" else 3))

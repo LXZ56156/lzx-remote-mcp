@@ -33,7 +33,7 @@
 
 ### 阶段一：P0 紧急止血（修复实测真实缺陷）
 
-- [ ] **P0-1：彻底根治孤儿 `ssh.exe` 占用 `18080` 端口刷屏问题**（`scripts/tunnel_supervisor.pyw`）
+- [x] **P0-1：彻底根治孤儿 `ssh.exe` 占用 `18080` 端口刷屏问题**（`scripts/tunnel_supervisor.pyw`）
   - **实测根因**：计划任务重启 `LZX-RemoteMCP-Tunnel` 时仅终止父 `pythonw.exe`，未连带终止子 `ssh.exe`（实测 PID `35228`，父进程 `9936` 已死），导致新拉起的 `tunnel_supervisor.pyw` 每 15s 无限撞 `remote port forwarding failed for listen port 18080`（`logs/tunnel.log` 暴涨超 1,564 行）。
   - **修复方案**：
     1. 启动隧道前，清理所有残留的 `-R 127.0.0.1:18080:127.0.0.1:8765 zgo-hk` 孤儿 `ssh.exe`；
@@ -41,12 +41,12 @@
     3. 增加基于 Windows Named Mutex 或锁文件的单实例保护，防止重复拉起多个 `tunnel_supervisor.pyw`。
   - **验收标准**：连续重启 `LZX-RemoteMCP-Tunnel` 3 次，主机仅存 1 个 `ssh.exe`、1 组 `tunnel_supervisor.pyw`，`tunnel.log` 零端口冲突报错。
 
-- [ ] **P0-2：补齐 `gateway/.venv` 富文档解析依赖**（`gateway/pyproject.toml`）
+- [x] **P0-2：补齐 `gateway/.venv` 富文档解析依赖**（`gateway/pyproject.toml`）
   - **实测根因**：`read_file` 已实现 `.pdf`/`.docx`/`.xlsx` 解析分支，但 `gateway/.venv` 缺少 `pypdf`、`python-docx`、`openpyxl`，调用即报错。
   - **修复方案**：在 `gateway/` 执行 `uv add pypdf python-docx openpyxl`（纯 Python 零编译）。
   - **验收标准**：实测 `read_file` 读取真实 `.pdf`/`.docx`/`.xlsx` 文件均正常返回结构化文本与页/表摘要。
 
-- [ ] **P0-3：修复 `shell_run` 后台轮询状态机与 `PS>` 提示符泄漏**（`gateway/shell_pool.py`）
+- [x] **P0-3：修复 `shell_run` 后台轮询状态机与 `PS>` 提示符泄漏**（`gateway/shell_pool.py`）
   - **实测根因**：
     1. `shell_pool.py:312-324`：`command=""` 轮询分支未持有上次超时的 `token`/`end_re`，直接返回原始缓冲区，导致 `__LZX_END_<token>__:0:<cwd>:__LZX_EOL_<token>__` 泄漏进 `output`、`sess.cwd` 未更新、且 `running` 永远为 `true`；
     2. `shell_pool.py:240`：`function global:prompt { '' }` 返回空字符串会触发 PowerShell 默认回退打印 `PS>`。
@@ -56,30 +56,30 @@
     3. 初始化 prompt 改为 `function global:prompt { ' ' }`（单空格）并在输出首尾清洗，彻底消除 `PS>` 残留。
   - **验收标准**：3s 命令以 `timeout_sec=1.5` 超时后，单次 `shell_run(command="", session=...)` 干净返回 `running: false, ok: true, exit_code: 0`，输出不含 `__LZX_END_` 与 `PS>`。
 
-- [ ] **P0-4：消除 `write_or_edit_file` 语法校验的 `__pycache__` 磁盘污染**（`gateway/core_tools.py:320`）
+- [x] **P0-4：消除 `write_or_edit_file` 语法校验的 `__pycache__` 磁盘污染**（`gateway/core_tools.py:320`）
   - **实测根因**：`_run_quick_verify` 调用 `py_compile.compile(str(path), doraise=True)`，每次编辑 `.py` 都在项目目录落盘 `__pycache__/*.pyc`。
   - **修复方案**：改用纯内存 `compile(path.read_text(encoding="utf-8-sig"), str(path), "exec")`，零磁盘副作用且耗时降至 <1 ms。
   - **验收标准**：编辑临时目录 `.py` 文件后校验返回 `python syntax OK`，且目录内无 `__pycache__` 生成。
 
 ### 阶段二：P1 稳定性、并发与性能加固
 
-- [ ] **P1-1：解除 `async def` 工具中的同步 `subprocess.run` 事件循环阻塞**（`gateway/core_tools.py:226,238,338,354`）
+- [x] **P1-1：解除 `async def` 工具中的同步 `subprocess.run` 事件循环阻塞**（`gateway/core_tools.py:226,238,338,354`）
   - 将 `_gather_project_context` 与 `_run_quick_verify` 中的 `subprocess.run` 改为 `asyncio.create_subprocess_exec` 或通过 `asyncio.to_thread` 卸载，防止并发调用时阻塞 FastMCP 异步事件循环。
 
-- [ ] **P1-2：`read_file` 正向读取流式切片，防止超大文件 OOM**（`gateway/core_tools.py:484`）
+- [x] **P1-2：`read_file` 正向读取流式切片，防止超大文件 OOM**（`gateway/core_tools.py:484`）
   - 文件体积 > 1 MB 时改用逐行流式迭代（`itertools.islice`），避免读 100 MB 日志前 50 行时整文件载入内存；仅在小文件（≤ 1 MB）或需要精确 `total_lines` 时快速计数。
 
-- [ ] **P1-3：`write_or_edit_file` 原子落盘 + 缩进自适应容错 + 内存上限控制**（`gateway/core_tools.py:33-62,137-152`）
+- [x] **P1-3：`write_or_edit_file` 原子落盘 + 缩进自适应容错 + 内存上限控制**（`gateway/core_tools.py:33-62,137-152`）
   - `_write_text_with_format` 改为写同目录临时文件后 `os.replace()` 原子替换，防止异常中断导致文件截断；
   - `_apply_edit_waterfall` 的 `whitespace_tolerant` 分支计算匹配块与 `old_text` 的公共前导缩进差值，自动将 `new_text` 对齐到目标文件实际缩进，防止破坏 Python 缩进；
   - 为 `_OBSERVED_FILES`（按条数上限 2,000 LRU）与 `_UNDO_HISTORY`（按总字节上限 32 MB LRU）增加内存封顶，防止长时运行内存泄漏；
   - 新增可选参数 `strict_cas: bool = False`，允许高危写入场景在检测到外部并发修改时直接拒绝而非仅发 `cas_warning`。
 
-- [ ] **P1-4：`read_image_fast` 跳过 PNG 中转直出 WebP（提速 3–4×）**（`gateway/core_tools.py:839-869`、`gateway/image_middleware.py`）
+- [x] **P1-4：`read_image_fast` 跳过 PNG 中转直出 WebP（提速 3–4×）**（`gateway/core_tools.py:839-869`、`gateway/image_middleware.py`）
   - 新增 `ImagePipeline.process_pil_image(img, ...)`，让 `screen` 与 `clipboard` 直接把 `PIL.Image` 编码为 WebP，省去「PIL → PNG 编码 → PNG 解码 → WebP 编码」双倍开销，预计本地编码耗时从 **217 ms 降至 ~50 ms**；
   - 可选支持 `crop: list[int] | None = None`（`[x, y, w, h]`）与 `all_screens: bool = False`，支持多屏与高分屏局部高清放大。
 
-- [ ] **P1-5：统一 `search_files` 排除规则与 `call_subtool` 管线错误语义**（`gateway/core_tools.py:738`、`gateway/server.py:360`）
+- [x] **P1-5：统一 `search_files` 排除规则与 `call_subtool` 管线错误语义**（`gateway/core_tools.py:738`、`gateway/server.py:360`）
   - `search_files(mode="files", include_hidden=True)` 对齐 `read_file` 目录树，默认排除 `.git`、`__pycache__`、`node_modules`、`.venv`；
   - `call_subtool(steps=..., stop_on_error=False)` 在部分步骤成功时，返回结构化 `ok: false` 载荷而非把整次 MCP 响应标记为 `is_error=True`（仅在 `stop_on_error=True` 失败或全部步骤失败时置 `is_error=True`），避免云端客户端将成功步骤结果整包丢弃。
 
@@ -87,25 +87,25 @@
 
 ### 阶段三：P2 极限压榨远程 RTT 与代码级体感
 
-- [ ] **P2-1：`call_subtool(steps=[...])` 支持步骤间变量传递（真单 RTT 本地编排）**（`gateway/server.py`）
+- [x] **P2-1：`call_subtool(steps=[...])` 支持步骤间变量传递（真单 RTT 本地编排）**（`gateway/server.py`）
   - **痛点**：当前 `steps` 仅支持静态参数，无法把前一步输出的 `node_id`/`tab_id`/`window` 传给下一步，浏览器与桌面操作仍需多轮 RTT。
   - **方案**：在 `call_subtool` 管线循环中维护 `step_outputs`，在调用第 `k` 步前递归解析参数字符串中的轻量占位符：
     - `$steps[i].text`（原始文本）、`$steps[i].json.a.b[0]`（解析 JSON 路径取值）、`$prev.json.xxx`（上一步快捷引用）；
   - **收益**：1 次远程 RTT 完成「`browser_codex_find_element` → `browser_codex_click_element` → `browser_codex_screenshot`」或「`desktop_list_windows` → `desktop_get_window_state`」，交互延迟直降 60–75%。
 
-- [ ] **P2-2：`read_file` 增加 `outline: bool = False` 轻量结构视图**（`gateway/core_tools.py`）
+- [x] **P2-2：`read_file` 增加 `outline: bool = False` 轻量结构视图**（`gateway/core_tools.py`）
   - **痛点**：浏览大代码文件时，直接分页读费 Token，唤起 Serena LSP 冷启动又需 ~2.5 s。
   - **方案**：`read_file(..., outline=True)` 对 `.py` 用标准库 `ast`、对 `.ts`/`.tsx`/`.js`/`.jsx`/`.go`/`.rs`/`.ps1` 用轻量正则提取类/函数/方法签名与精确起止行号（<5 ms），无需启动 LSP 即可 1 轮摸清文件骨架并精准切片读取。
 
-- [ ] **P2-3：富文档分页读取闭环**（`gateway/core_tools.py`）
+- [x] **P2-3：富文档分页读取闭环**（`gateway/core_tools.py`）
   - 在 `read_file` 读取 `.pdf` 时复用 `start_line`/`max_lines` 作为起止页码分页（如 `start_line=1, max_lines=10` 读 1–10 页）；读取 `.xlsx` 时支持按行区间切片，避免长文档截断丢失后半部分。
 
 ### 阶段四：P3 工程运维与版本化闭环
 
-- [ ] **P3-1：`scripts/status.ps1` 增加进程唯一性与日志健康度检测**
+- [x] **P3-1：`scripts/status.ps1` 增加进程唯一性与日志健康度检测**
   - 检测 `tunnel_supervisor.pyw` / `ssh.exe` / `gateway.server` 是否存在孤儿或多实例进程，若检测到重复进程或近 5 分钟 `tunnel.log` 连续端口转发失败，直接标红告警并给出清理建议。
 
-- [ ] **P3-2：`D:\projects\lzx-remote-mcp` 初始化本地 Git 仓库与扩充回归探针**
+- [x] **P3-2：`D:\projects\lzx-remote-mcp` 初始化本地 Git 仓库与扩充回归探针**
   - 在项目根目录初始化本地 Git 仓库（确认 `.secrets/`、`logs/`、`.venv/` 已被 `.gitignore` 严格忽略），让每次迭代可享受 `write_or_edit_file` 自动 `git diff --stat` 与版本回溯；
   - 将 P0–P2 全部新能力（轮询状态机、零 `PS>` 残留、零 `__pycache__`、富文档抽取、缩进自适应编辑、`steps` 变量传递、`outline` 模式）加入 `scripts/e2e_verify.py` 自动化回归验收。
 

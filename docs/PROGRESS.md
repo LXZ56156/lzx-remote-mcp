@@ -44,6 +44,17 @@
     - ConPTY 会话池 30 分钟闲置自动 GC；`/healthz` 与 `scripts/status.ps1` 接入 `cached_subtools`、`conpty` 与 `serena.session_ready` 状态展示；`scripts/tunnel_supervisor.pyw` 针对 `18080` 僵尸端口转发失败自动跳至 ≥5s 智能退避。
     - 扩充后的 `scripts/e2e_verify.py` 全量通过（8 工具预算不变，公网 `https://lzx-mcp-hk.duckdns.org/healthz` 200 OK）。
   - **云端技能已同步**：已完成云端 `local-agent-workflow` 技能更新，主力切换为 Lzx Remote MCP V3 全能力（DC 保留为应急冷备）。
-- [ ] **M6：V4 真机审计缺陷修复与媲美本地 Agent 极致优化（计划已落盘，详见 `docs/OPTIMIZATION_ROADMAP_V4.md`）**
-  - **P0 待修复**：清理孤儿 `ssh.exe` + `tunnel_supervisor.pyw` 绑定 Windows Job Object 与单实例锁；补装 `pypdf`/`python-docx`/`openpyxl` 富文档依赖；修复 `shell_run(command='')` 轮询状态机与空 prompt 泄漏 `PS>`；`write_or_edit_file` 用内存 `compile()` 替代 `py_compile` 消除 `__pycache__` 污染。
-  - **P1/P2 待升级**：异步化 `subprocess.run`、大文件流式切片、原子写 + 缩进自适应 + 内存上限、`read_image_fast` 直出 WebP 提速 3–4×、`call_subtool(steps=...)` 步骤间变量传递、`read_file(outline=True)` 轻量代码骨架、富文档分页、`status.ps1` 孤儿进程告警与本地 Git 初始化。
+- [x] **M6：V4 真机审计缺陷修复与媲美本地 Agent 极致优化（2026-12-12 全量落地并公网深度压测通过，详见 `docs/OPTIMIZATION_ROADMAP_V4.md`）**
+  - **P0 全部修复并验收**：
+    - `scripts/tunnel_supervisor.pyw`：接入 Win32 `CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、Named Mutex 单实例锁与启动前孤儿 `ssh.exe` 自动清理；实测自动清理孤儿 PID `35228`，连续重启 3 次始终仅存 1 个 `ssh.exe`，零端口冲突。
+    - `gateway/pyproject.toml`：零编译补装 `pypdf 7.3.1`、`python-docx 1.2.0`、`openpyxl 3.1.5`。
+    - `gateway/shell_pool.py`：`PersistentConPTYSession` 持久化活跃命令状态机，`command=""` 轮询干净剥离 marker、更新 `cwd` 并返回 `running=False, exit_code=0`；`prompt` 改为单空格彻底消除 `PS>` 泄漏。
+    - `gateway/core_tools.py`：`.py` 语法校验改为纯内存 `compile()`，彻底消除 `__pycache__` 磁盘污染。
+  - **P1/P2 全部升级并深度压测优化**：
+    - 全面异步化 `_gather_project_context` 与 `_run_quick_verify` 子进程调用；`read_file` >1 MB 文件改用 `itertools.islice` 流式切片防 OOM；`write_or_edit_file` 实现同目录临时文件 `os.replace` 原子写、缩进自适应容错编辑、LRU/32 MB 内存封顶及 `strict_cas=True` 硬拦截。
+    - `read_image_fast` 直出 WebP 跳过 PNG 中转，并在公网实战压测中进一步消除无 EXIF 内存图 12 MB 拷贝 + 切换 `BILINEAR + method=1`，本地编码耗时从 **217 ms 降至 60–64 ms**（提速 3.4–3.6×，支持 `crop=[x,y,w,h]` 与 `all_screens`）。
+    - `search_files` 统一排除 `.git`/`__pycache__`/`node_modules`/`.venv`；`call_subtool(steps=...)` 修复 `stop_on_error=False` 部分成功错误语义，支持 `$steps[i].text` / `$steps[i].json.a.b[0]` / `$prev.json.xxx` 原生类型变量传递，并自动附带非 JSON 输出的 `json_keys` 提示。
+    - `read_file` 新增 `<5 ms` 轻量 `outline=True` 代码骨架视图（`.py` AST + `.ts/.js/.go/.rs/.ps1` 正则）及 `.pdf`/`.xlsx` 分页读取。
+  - **P3 运维加固与公网 24 项深度模拟验收**：
+    - `scripts/status.ps1` 增加根实例唯一性、孤儿 `ssh.exe` 识别与近 5 分钟 `tunnel.log` 端口转发健康检测。
+    - 初始化本地 Git 仓库（严格忽略 `.secrets/`、`logs/`、`.venv/`）；扩充 `scripts/e2e_verify.py` 17 项全过；另通过公网入口 `https://lzx-mcp-hk.duckdns.org/mcp` 完成 24 项网页端深度模拟压测（并发 5 路读 636 ms、中文/Here-String、双轮询、并发会话零阻塞 673 ms、CUA 2 步变量管线 104.9 ms、Serena 2 步 LSP 管线），**0 缺陷通过**。
