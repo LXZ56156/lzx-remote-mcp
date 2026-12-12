@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import tomllib
 from pathlib import Path
 from typing import Any, Literal
@@ -27,7 +28,7 @@ from .shell_pool import ConPTYShellPool, truncate_output
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif"}
 RICH_DOC_EXTENSIONS = {".pdf", ".docx", ".xlsx"}
-TREE_SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
+TREE_SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".secrets"}
 
 _MAX_OBSERVED_FILES = 2000
 _MAX_UNDO_PER_FILE = 20
@@ -39,13 +40,20 @@ _OBSERVED_FILES: OrderedDict[str, tuple[int, str]] = OrderedDict()
 # Ring-buffer undo snapshots (LRU & total-bytes bounded): resolved_path -> deque[raw_bytes]
 _UNDO_HISTORY: OrderedDict[str, deque[bytes]] = OrderedDict()
 _UNDO_TOTAL_BYTES = 0
+_STATE_LOCK = threading.Lock()
+
+
+def _get_observed(key: str) -> tuple[int, str] | None:
+    with _STATE_LOCK:
+        return _OBSERVED_FILES.get(key)
 
 
 def _record_observed(key: str, fp: tuple[int, str]) -> None:
-    _OBSERVED_FILES[key] = fp
-    _OBSERVED_FILES.move_to_end(key)
-    while len(_OBSERVED_FILES) > _MAX_OBSERVED_FILES:
-        _OBSERVED_FILES.popitem(last=False)
+    with _STATE_LOCK:
+        _OBSERVED_FILES[key] = fp
+        _OBSERVED_FILES.move_to_end(key)
+        while len(_OBSERVED_FILES) > _MAX_OBSERVED_FILES:
+            _OBSERVED_FILES.popitem(last=False)
 
 
 def _push_undo(key: str, raw_bytes: bytes) -> None:
@@ -54,43 +62,45 @@ def _push_undo(key: str, raw_bytes: bytes) -> None:
     if size > _MAX_UNDO_TOTAL_BYTES:
         return
 
-    dq = _UNDO_HISTORY.get(key)
-    if dq is None:
-        dq = deque()
-        _UNDO_HISTORY[key] = dq
-    else:
-        _UNDO_HISTORY.move_to_end(key)
+    with _STATE_LOCK:
+        dq = _UNDO_HISTORY.get(key)
+        if dq is None:
+            dq = deque()
+            _UNDO_HISTORY[key] = dq
+        else:
+            _UNDO_HISTORY.move_to_end(key)
 
-    while len(dq) >= _MAX_UNDO_PER_FILE:
-        old = dq.popleft()
-        _UNDO_TOTAL_BYTES -= len(old)
+        while len(dq) >= _MAX_UNDO_PER_FILE:
+            old = dq.popleft()
+            _UNDO_TOTAL_BYTES -= len(old)
 
-    dq.append(raw_bytes)
-    _UNDO_TOTAL_BYTES += size
+        dq.append(raw_bytes)
+        _UNDO_TOTAL_BYTES += size
 
-    # Evict oldest snapshots globally until under budget
-    while _UNDO_TOTAL_BYTES > _MAX_UNDO_TOTAL_BYTES and _UNDO_HISTORY:
-        oldest_key, oldest_dq = next(iter(_UNDO_HISTORY.items()))
-        if oldest_dq:
-            evicted = oldest_dq.popleft()
-            _UNDO_TOTAL_BYTES -= len(evicted)
-        if not oldest_dq:
-            _UNDO_HISTORY.pop(oldest_key, None)
+        # Evict oldest snapshots globally until under budget
+        while _UNDO_TOTAL_BYTES > _MAX_UNDO_TOTAL_BYTES and _UNDO_HISTORY:
+            oldest_key, oldest_dq = next(iter(_UNDO_HISTORY.items()))
+            if oldest_dq:
+                evicted = oldest_dq.popleft()
+                _UNDO_TOTAL_BYTES -= len(evicted)
+            if not oldest_dq:
+                _UNDO_HISTORY.pop(oldest_key, None)
 
 
 def _pop_undo(key: str) -> tuple[bytes | None, int]:
     global _UNDO_TOTAL_BYTES
-    dq = _UNDO_HISTORY.get(key)
-    if not dq:
-        return None, 0
-    data = dq.pop()
-    _UNDO_TOTAL_BYTES = max(0, _UNDO_TOTAL_BYTES - len(data))
-    remaining = len(dq)
-    if not dq:
-        _UNDO_HISTORY.pop(key, None)
-    else:
-        _UNDO_HISTORY.move_to_end(key)
-    return data, remaining
+    with _STATE_LOCK:
+        dq = _UNDO_HISTORY.get(key)
+        if not dq:
+            return None, 0
+        data = dq.pop()
+        _UNDO_TOTAL_BYTES = max(0, _UNDO_TOTAL_BYTES - len(data))
+        remaining = len(dq)
+        if not dq:
+            _UNDO_HISTORY.pop(key, None)
+        else:
+            _UNDO_HISTORY.move_to_end(key)
+        return data, remaining
 
 
 def _file_fingerprint(path: Path, raw_bytes: bytes | None = None) -> tuple[int, str]:
@@ -333,6 +343,7 @@ async def _run_subprocess_async(
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=cwd,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -353,9 +364,19 @@ async def _run_subprocess_async(
 
 
 async def _gather_project_context(root: Path) -> dict[str, Any] | None:
-    is_git = (root / ".git").exists()
-    markers = ["AGENTS.md", "README.md", "CLAUDE.md", "pyproject.toml", "package.json"]
-    docs_present = [m for m in markers if (root / m).exists()]
+    markers = [
+        "AGENTS.md",
+        "README.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "docs/PROGRESS.md",
+        ".agent/rules",
+        "pyproject.toml",
+        "package.json",
+    ]
+    is_git, docs_present = await asyncio.to_thread(
+        lambda: ((root / ".git").exists(), [m for m in markers if (root / m).exists()])
+    )
     if not is_git and not docs_present:
         return None
     ctx: dict[str, Any] = {"is_git_repo": is_git, "docs_present": docs_present}
@@ -399,10 +420,26 @@ _OUTLINE_REGEX_MAP: dict[str, list[tuple[str, re.Pattern[str]]]] = {
         ("class", re.compile(r"^\s*class\s+([A-Za-z_]\w*)", re.IGNORECASE)),
         ("function", re.compile(r"^\s*(?:function|filter)\s+([A-Za-z_][\w-]*)", re.IGNORECASE)),
     ],
+    ".c": [
+        ("struct", re.compile(r"^\s*(?:typedef\s+)?(?:struct|union|enum)\s+([A-Za-z_]\w*)")),
+        ("class", re.compile(r"^\s*(?:template\s*<[^>]*>\s*)?(?:class|namespace)\s+([A-Za-z_][\w:]*)")),
+        (
+            "function",
+            re.compile(
+                r"^(?!\s*(?:if|for|while|switch|catch|return|else|do|sizeof|typedef|#|//|/\*)\b)"
+                r"\s*(?:[A-Za-z_][\w:*&<>\s]*?\s+)?([A-Za-z_~][\w:~]*)\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:\{|$)"
+            ),
+        ),
+    ],
 }
 for _alias in (".tsx", ".js", ".jsx", ".mjs", ".cjs"):
     _OUTLINE_REGEX_MAP[_alias] = _OUTLINE_REGEX_MAP[".ts"]
 _OUTLINE_REGEX_MAP[".psm1"] = _OUTLINE_REGEX_MAP[".ps1"]
+for _c_alias in (".h", ".cpp", ".hpp", ".cc", ".hh"):
+    _OUTLINE_REGEX_MAP[_c_alias] = _OUTLINE_REGEX_MAP[".c"]
+
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
+_MD_FENCE_RE = re.compile(r"^\s*(```|~~~)")
 
 
 def _estimate_brace_end(lines: list[str], start_idx: int) -> int:
@@ -462,6 +499,38 @@ def _extract_code_outline(path: Path, max_chars: int) -> dict[str, Any]:
                         _visit(nested, depth + 1)
 
         _visit(tree.body, 0)
+    elif ext in (".md", ".markdown"):
+        in_fence = False
+        fence_marker = ""
+        raw_headings: list[tuple[int, int, str]] = []
+        for idx, line in enumerate(lines):
+            fm = _MD_FENCE_RE.match(line)
+            if fm:
+                if not in_fence:
+                    in_fence = True
+                    fence_marker = fm.group(1)
+                elif line.strip().startswith(fence_marker):
+                    in_fence = False
+                    fence_marker = ""
+                continue
+            if in_fence:
+                continue
+            hm = _MD_HEADING_RE.match(line)
+            if hm:
+                level = len(hm.group(1))
+                title = hm.group(2).strip()
+                raw_headings.append((idx + 1, level, title))
+        total_lines = len(lines)
+        for h_i, (start_ln, level, title) in enumerate(raw_headings):
+            end_ln = total_lines
+            for next_start, next_level, _ in raw_headings[h_i + 1 :]:
+                if next_level <= level:
+                    end_ln = next_start - 1
+                    break
+            indent = "  " * (level - 1)
+            hashes = "#" * level
+            symbols.append({"kind": f"h{level}", "name": title, "start_line": start_ln, "end_line": end_ln, "depth": level - 1})
+            formatted_lines.append(f"L{start_ln}-L{end_ln} {indent}{hashes} {title}")
     elif ext in _OUTLINE_REGEX_MAP:
         patterns = _OUTLINE_REGEX_MAP[ext]
         for idx, line in enumerate(lines):
@@ -477,7 +546,7 @@ def _extract_code_outline(path: Path, max_chars: int) -> dict[str, Any]:
         return {
             "ok": False,
             "path": str(path),
-            "error": f"Outline mode supports .py/.ts/.tsx/.js/.jsx/.mjs/.go/.rs/.ps1 (got '{ext}'). Read with start_line/max_lines instead.",
+            "error": f"Outline mode supports .py/.ts/.tsx/.js/.jsx/.mjs/.go/.rs/.ps1/.c/.h/.cpp/.hpp/.md (got '{ext}'). Read with start_line/max_lines instead.",
         }
 
     outline_text, truncated = truncate_output("\n".join(formatted_lines), max_chars)
@@ -493,12 +562,23 @@ def _extract_code_outline(path: Path, max_chars: int) -> dict[str, Any]:
     }
 
 
+def _parse_xlsx_anchor(target: str) -> tuple[str, str | None]:
+    """Split 'path/to/file.xlsx#Sheet1!A1:D50' into ('path/to/file.xlsx', 'Sheet1!A1:D50')."""
+    if "#" not in target:
+        return target, None
+    file_part, anchor = target.split("#", 1)
+    if file_part.lower().endswith(".xlsx") and anchor.strip():
+        return file_part, anchor.strip()
+    return target, None
+
+
 def _read_rich_document(
     path: Path,
     max_chars: int,
     *,
     start_line: int = 1,
     max_lines: int = 250,
+    sheet_spec: str | None = None,
 ) -> dict[str, Any]:
     ext = path.suffix.lower()
     if ext == ".pdf":
@@ -540,25 +620,35 @@ def _read_rich_document(
                 "error": "DOCX extraction requires 'python-docx' (not installed in gateway venv). Install via 'uv add python-docx' in gateway/.",
             }
         doc = docx.Document(str(path))
-        parts = [p.text for p in doc.paragraphs if p.text.strip()]
+        blocks: list[str] = [p.text for p in doc.paragraphs if p.text.strip()]
         for t_idx, table in enumerate(doc.tables, 1):
             rows = [" | ".join(cell.text.strip().replace("\n", " ") for cell in row.cells) for row in table.rows]
             if rows:
-                parts.append(f"\n[Table {t_idx}]\n" + "\n".join(rows))
-        joined, truncated = truncate_output("\n".join(parts), max_chars)
+                blocks.append(f"[Table {t_idx}]\n" + "\n".join(rows))
+        total_blocks = len(blocks)
+        start_block = max(1, start_line)
+        block_limit = max(1, min(max_lines, 500))
+        end_block = min(total_blocks, start_block + block_limit - 1)
+        sliced = blocks[start_block - 1 : end_block] if total_blocks > 0 and start_block <= total_blocks else []
+        joined, char_truncated = truncate_output("\n\n".join(sliced), max_chars)
         return {
             "ok": True,
             "type": "docx",
             "path": str(path),
             "paragraphs": len(doc.paragraphs),
             "tables": len(doc.tables),
-            "truncated": truncated,
+            "total_blocks": total_blocks,
+            "start_block": start_block,
+            "end_block": end_block if sliced else start_block - 1,
+            "has_more": end_block < total_blocks,
+            "truncated": char_truncated or (end_block < total_blocks),
             "content": joined,
         }
 
     if ext == ".xlsx":
         try:
             import openpyxl  # type: ignore[import-not-found]
+            from openpyxl.utils.cell import range_boundaries  # type: ignore[import-not-found]
         except ImportError:
             return {
                 "ok": False,
@@ -566,41 +656,101 @@ def _read_rich_document(
             }
         wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
         try:
-            start_row = max(1, start_line)
+            all_sheets = list(wb.sheetnames)
+            selected_sheet: str | None = None
+            cell_range: str | None = None
+            min_col: int | None = None
+            max_col: int | None = None
+            range_min_row: int | None = None
+            range_max_row: int | None = None
+
+            if sheet_spec:
+                if "!" in sheet_spec:
+                    s_part, r_part = sheet_spec.split("!", 1)
+                    selected_sheet = s_part.strip().strip("'\"")
+                    cell_range = r_part.strip()
+                else:
+                    selected_sheet = sheet_spec.strip().strip("'\"")
+                if selected_sheet not in wb.sheetnames:
+                    return {
+                        "ok": False,
+                        "type": "xlsx",
+                        "path": str(path),
+                        "sheets": all_sheets,
+                        "error": f"Sheet '{selected_sheet}' not found. Available sheets: {all_sheets}",
+                    }
+                if cell_range:
+                    try:
+                        min_col, range_min_row, max_col, range_max_row = range_boundaries(cell_range)
+                    except Exception as exc:
+                        return {
+                            "ok": False,
+                            "type": "xlsx",
+                            "path": str(path),
+                            "error": f"Invalid cell range '{cell_range}': {exc}",
+                        }
+                target_sheets = [selected_sheet]
+            else:
+                target_sheets = all_sheets
+
             row_limit = max(1, min(max_lines, 500))
-            end_row_target = start_row + row_limit - 1
+            if range_min_row is not None and range_max_row is not None:
+                start_row = range_min_row + max(0, start_line - 1)
+                end_row_target = min(range_max_row, start_row + row_limit - 1)
+                hard_max_row = range_max_row
+            else:
+                start_row = max(1, start_line)
+                end_row_target = start_row + row_limit - 1
+                hard_max_row = None
+
             parts = []
             any_more = False
-            for name in wb.sheetnames:
+            for name in target_sheets:
                 ws = wb[name]
                 rows_out: list[str] = []
-                for r_idx, row in enumerate(ws.iter_rows(min_row=start_row, values_only=True), start_row):
+                iter_kwargs: dict[str, Any] = {"min_row": start_row, "values_only": True}
+                if min_col is not None:
+                    iter_kwargs["min_col"] = min_col
+                if max_col is not None:
+                    iter_kwargs["max_col"] = max_col
+                if hard_max_row is not None:
+                    iter_kwargs["max_row"] = hard_max_row
+
+                for r_idx, row in enumerate(ws.iter_rows(**iter_kwargs), start_row):
                     if r_idx > end_row_target:
-                        rows_out.append(f"... (sheet rows paused at row {end_row_target}; pass start_line={end_row_target + 1} for next page)")
+                        rows_out.append(
+                            f"... (sheet rows paused at row {end_row_target}; pass start_line={end_row_target + 1} for next page)"
+                        )
                         any_more = True
                         break
                     if any(v is not None for v in row):
                         rows_out.append(f"R{r_idx}: " + " | ".join("" if v is None else str(v) for v in row))
-                parts.append(f"=== Sheet: {name} (rows {start_row}..{end_row_target}) ===\n" + "\n".join(rows_out))
+                header_range = f" {cell_range}" if cell_range else f" (rows {start_row}..{end_row_target})"
+                parts.append(f"=== Sheet: {name}{header_range} ===\n" + "\n".join(rows_out))
             joined, char_truncated = truncate_output("\n\n".join(parts), max_chars)
-            return {
+            res_xlsx: dict[str, Any] = {
                 "ok": True,
                 "type": "xlsx",
                 "path": str(path),
-                "sheets": list(wb.sheetnames),
+                "sheets": all_sheets,
                 "start_row": start_row,
                 "end_row": end_row_target,
                 "has_more": any_more,
                 "truncated": char_truncated or any_more,
                 "content": joined,
             }
+            if selected_sheet:
+                res_xlsx["selected_sheet"] = selected_sheet
+            if cell_range:
+                res_xlsx["range"] = cell_range
+            return res_xlsx
         finally:
             wb.close()
 
     return {"ok": False, "error": f"Unsupported rich document format: {ext}"}
 
 
-async def _run_quick_verify(path: Path) -> dict[str, Any]:
+def _sync_syntax_verify(path: Path) -> dict[str, Any]:
     report: dict[str, Any] = {}
     ext = path.suffix.lower()
     try:
@@ -621,16 +771,28 @@ async def _run_quick_verify(path: Path) -> dict[str, Any]:
                 report["syntax"] = "yaml OK"
             except ImportError:
                 pass
-        elif ext in (".js", ".mjs"):
-            node = shutil.which("node")
-            if node:
-                rc, out, err = await _run_subprocess_async([node, "--check", str(path)], timeout=5.0)
-                if rc == 0:
-                    report["syntax"] = "node --check OK"
-                else:
-                    report["syntax_error"] = (err or out).strip()
     except Exception as exc:
         report["syntax_error"] = str(exc)
+    return report
+
+
+async def _run_quick_verify(path: Path) -> dict[str, Any]:
+    ext = path.suffix.lower()
+    if ext in (".py", ".json", ".toml", ".yaml", ".yml"):
+        report = await asyncio.to_thread(_sync_syntax_verify, path)
+    else:
+        report = {}
+        if ext in (".js", ".mjs"):
+            node = shutil.which("node")
+            if node:
+                try:
+                    rc, out, err = await _run_subprocess_async([node, "--check", str(path)], timeout=5.0)
+                    if rc == 0:
+                        report["syntax"] = "node --check OK"
+                    else:
+                        report["syntax_error"] = (err or out).strip()
+                except Exception as exc:
+                    report["syntax_error"] = str(exc)
 
     git = shutil.which("git")
     if git:
@@ -695,14 +857,18 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         timeout_sec: float = 35.0,
         reset: bool = False,
         interrupt: bool = False,
+        close: bool = False,
+        raw_stdin: bool = False,
         max_output_chars: int = 16000,
         compact: bool = True,
     ) -> dict[str, Any]:
         """Run a PowerShell command in a persistent stateful Windows ConPTY session.
         Working directory, env vars, local variables, and venv persist across calls with the same session name.
         Supports multi-line scripts, quotes, and here-strings cleanly.
-        Pass command='' to poll output/completion of a still-running command, interrupt=True to send Ctrl+C
-        without losing cwd/venv, reset=True to restart the session, or compact=False for verbatim raw output."""
+        Pass command='' to poll output/completion of a still-running command, raw_stdin=True to feed raw input
+        to an interactive REPL/prompt (e.g. python -i, gdb, ssh, y/n), interrupt=True to send Ctrl+C
+        without losing cwd/venv, close=True to terminate and free the session without respawning,
+        reset=True to restart the session, or compact=False for verbatim raw output."""
         return await shell_pool.run(
             command=command,
             session=session,
@@ -710,66 +876,33 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             timeout_sec=timeout_sec,
             reset=reset,
             interrupt=interrupt,
+            close=close,
+            raw_stdin=raw_stdin,
             max_output_chars=max_output_chars,
             compact=compact,
         )
 
-    async def _read_single_path(
-        target: str,
+    def _sync_read_text_file(
+        p: Path,
         *,
         start_line: int,
         max_lines: int,
         max_chars: int,
-        depth: int,
-        project_context: bool,
-        outline: bool,
     ) -> dict[str, Any]:
-        p = Path(target).expanduser()
-        if not p.exists():
-            return {"ok": False, "path": str(p), "error": f"File not found: {p}"}
-        if p.is_dir():
-            tree_lines, shown = _build_dir_tree(p, max_depth=depth)
-            tree_text, truncated = truncate_output("\n".join(tree_lines), max_chars)
-            out: dict[str, Any] = {
-                "ok": True,
-                "type": "directory",
-                "path": str(p),
-                "depth": max(1, min(int(depth), 6)),
-                "count": shown,
-                "truncated": truncated,
-                "tree": tree_text,
-            }
-            if project_context:
-                pctx = await _gather_project_context(p)
-                if pctx is not None:
-                    out["project_context"] = pctx
-            return out
-        ext = p.suffix.lower()
-        if ext in IMAGE_EXTENSIONS:
-            return {
-                "ok": False,
-                "path": str(p),
-                "error": f"'{p.name}' is an image ({p.stat().st_size/1024:.1f} KB). Call read_image_fast(path='{p}') for 100x faster WebP + short-URL viewing.",
-            }
-        if ext in RICH_DOC_EXTENSIONS:
-            return await asyncio.to_thread(
-                _read_rich_document, p, max_chars, start_line=start_line, max_lines=max_lines
-            )
-        if outline:
-            return await asyncio.to_thread(_extract_code_outline, p, max_chars)
-
-        max_lines = max(1, min(max_lines, 1000))
         file_size = p.stat().st_size
         resolved_key = str(p.resolve())
         if file_size <= _STREAMING_FILE_THRESHOLD:
             try:
-                _record_observed(resolved_key, _file_fingerprint(p))
+                raw_bytes = p.read_bytes()
+                _record_observed(resolved_key, _file_fingerprint(p, raw_bytes))
             except Exception:
-                pass
+                raw_bytes = None
+        else:
+            raw_bytes = None
 
         if start_line < 0:
             tail_count = min(abs(start_line), 1000)
-            chunk, total = await asyncio.to_thread(_tail_lines_from_file, p, tail_count)
+            chunk, total = _tail_lines_from_file(p, tail_count)
             if total is not None:
                 actual_start = max(1, total - len(chunk) + 1)
                 numbered = "\n".join(f"{actual_start + i}: {line}" for i, line in enumerate(chunk))
@@ -790,13 +923,10 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
 
         start_line = max(1, start_line)
         if file_size > _STREAMING_FILE_THRESHOLD:
-            def _stream_slice() -> tuple[list[str], bool]:
-                with p.open("r", encoding="utf-8-sig", errors="replace") as f:
-                    raw_slice = list(itertools.islice(f, start_line - 1, start_line - 1 + max_lines + 1))
-                has_more = len(raw_slice) > max_lines
-                return [ln.rstrip("\r\n") for ln in raw_slice[:max_lines]], has_more
-
-            chunk, has_more = await asyncio.to_thread(_stream_slice)
+            with p.open("r", encoding="utf-8-sig", errors="replace") as f:
+                raw_slice = list(itertools.islice(f, start_line - 1, start_line - 1 + max_lines + 1))
+            has_more = len(raw_slice) > max_lines
+            chunk = [ln.rstrip("\r\n") for ln in raw_slice[:max_lines]]
             numbered = "\n".join(f"{start_line + i}: {line}" for i, line in enumerate(chunk))
             numbered, char_truncated = truncate_output(numbered, max_chars)
             return {
@@ -811,7 +941,11 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 "content": numbered,
             }
 
-        text = p.read_text(encoding="utf-8-sig", errors="replace")
+        if raw_bytes is not None:
+            payload = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
+            text = payload.decode("utf-8", errors="replace")
+        else:
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
         lines = text.splitlines()
         total = len(lines)
         chunk = lines[start_line - 1 : start_line - 1 + max_lines]
@@ -827,6 +961,63 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             "content": numbered,
         }
 
+    async def _read_single_path(
+        target: str,
+        *,
+        start_line: int,
+        max_lines: int,
+        max_chars: int,
+        depth: int,
+        project_context: bool,
+        outline: bool,
+    ) -> dict[str, Any]:
+        clean_target, xlsx_anchor = _parse_xlsx_anchor(target)
+        p = Path(clean_target).expanduser()
+        exists, is_dir = await asyncio.to_thread(lambda: (p.exists(), p.is_dir()))
+        if not exists:
+            return {"ok": False, "path": str(p), "error": f"File not found: {p}"}
+        if is_dir:
+            tree_lines, shown = await asyncio.to_thread(_build_dir_tree, p, max_depth=depth)
+            tree_text, truncated = truncate_output("\n".join(tree_lines), max_chars)
+            out: dict[str, Any] = {
+                "ok": True,
+                "type": "directory",
+                "path": str(p),
+                "depth": max(1, min(int(depth), 6)),
+                "count": shown,
+                "truncated": truncated,
+                "tree": tree_text,
+            }
+            if project_context:
+                pctx = await _gather_project_context(p)
+                if pctx is not None:
+                    out["project_context"] = pctx
+            return out
+        ext = p.suffix.lower()
+        if ext in IMAGE_EXTENSIONS:
+            fsize = await asyncio.to_thread(lambda: p.stat().st_size)
+            return {
+                "ok": False,
+                "path": str(p),
+                "error": f"'{p.name}' is an image ({fsize/1024:.1f} KB). Call read_image_fast(path='{p}') for 100x faster WebP + short-URL viewing.",
+            }
+        if ext in RICH_DOC_EXTENSIONS:
+            return await asyncio.to_thread(
+                _read_rich_document,
+                p,
+                max_chars,
+                start_line=start_line,
+                max_lines=max_lines,
+                sheet_spec=xlsx_anchor,
+            )
+        if outline:
+            return await asyncio.to_thread(_extract_code_outline, p, max_chars)
+
+        max_lines = max(1, min(max_lines, 1000))
+        return await asyncio.to_thread(
+            _sync_read_text_file, p, start_line=start_line, max_lines=max_lines, max_chars=max_chars
+        )
+
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def read_file(
         path: str = "",
@@ -839,10 +1030,11 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         outline: bool = False,
     ) -> dict[str, Any]:
         """All-in-one local reader: text files (line numbers, pagination, streaming for >1MB files,
-        start_line < 0 reverse tail), outline=True lightweight AST/regex code skeleton (<5ms without LSP),
-        multi-file batch reading via paths=[...], recursive directory trees (pass a directory path with depth=1..6;
-        auto-skips .git/node_modules/.venv/__pycache__ and includes git status + recent commits for git roots),
-        and paginated rich document extraction (.pdf pages via start_line/max_lines, .docx, .xlsx rows).
+        start_line < 0 reverse tail), outline=True lightweight AST/regex code skeleton (<5ms without LSP,
+        supports .py/.ts/.js/.go/.rs/.ps1/.c/.h/.cpp/.hpp/.md), multi-file batch reading via paths=[...],
+        recursive directory trees (pass a directory path with depth=1..6; auto-skips
+        .git/node_modules/.venv/__pycache__/.secrets and includes git status + recent commits + docs_present),
+        and paginated rich document extraction (.pdf pages, .docx blocks, .xlsx rows or '#Sheet!A1:D50' ranges).
         For images (.png/.jpg/.webp), call read_image_fast instead."""
         if paths:
             per_budget = max(1000, int(max_chars) // max(1, len(paths)))
@@ -895,134 +1087,173 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         detects concurrent edits (CAS warning, or hard reject with strict_cas=True), keeps a bounded 20-step
         undo buffer, and returns a compact 3-line unified diff plus zero-disk-footprint syntax verification."""
         p = Path(path).expanduser()
-        resolved_key = str(p.resolve()) if p.exists() else str(p)
 
-        if mode == "undo":
-            prev_bytes, remaining = _pop_undo(resolved_key)
-            if prev_bytes is None:
-                return {"ok": False, "error": f"No undo snapshot available for: {p}"}
-            _atomic_write_bytes(p, prev_bytes)
-            _record_observed(resolved_key, _file_fingerprint(p, prev_bytes))
-            res: dict[str, Any] = {
-                "ok": True,
-                "path": str(p),
-                "mode": "undo",
-                "bytes_restored": len(prev_bytes),
-                "remaining_undo": remaining,
-            }
-            if verify:
-                res["verify"] = await _run_quick_verify(p)
-            return res
+        def _sync_write_or_edit() -> tuple[dict[str, Any], bool]:
+            resolved_key = str(p.resolve()) if p.exists() else str(p)
 
-        cas_warning: str | None = None
-        orig_bytes: bytes | None = None
-        if p.exists() and p.is_file():
-            orig_bytes = p.read_bytes()
-            cur_fp = _file_fingerprint(p, orig_bytes)
-            obs = _OBSERVED_FILES.get(resolved_key)
-            if obs is not None and obs != cur_fp:
-                cas_warning = (
-                    f"File changed externally since last read_file (observed mtime/sha={obs}, current={cur_fp})."
-                )
-                if strict_cas:
-                    return {
-                        "ok": False,
-                        "path": str(p),
-                        "cas_conflict": True,
-                        "error": cas_warning,
-                    }
+            if mode == "undo":
+                prev_bytes, remaining = _pop_undo(resolved_key)
+                if prev_bytes is None:
+                    return {"ok": False, "error": f"No undo snapshot available for: {p}"}, False
+                _atomic_write_bytes(p, prev_bytes)
+                _record_observed(resolved_key, _file_fingerprint(p, prev_bytes))
+                return {
+                    "ok": True,
+                    "path": str(p),
+                    "mode": "undo",
+                    "bytes_restored": len(prev_bytes),
+                    "remaining_undo": remaining,
+                }, True
 
-        diff_text: str | None = None
-        if mode == "edit":
-            if not p.exists():
-                return {"ok": False, "error": f"File not found for edit: {p}"}
-            norm_raw, eol, has_bom, raw_bytes = _read_text_with_format(p)
-            if edits:
-                updated = norm_raw
-                applied = 0
-                strategies: list[str] = []
-                for idx, item in enumerate(edits):
-                    src = item.get("old_text")
-                    dst = item.get("new_text")
-                    if src is None or dst is None:
-                        return {"ok": False, "error": f"edits[{idx}] requires both old_text and new_text."}
-                    next_text, count_done, strategy, err_info = _apply_edit_waterfall(
-                        updated, src, dst, replace_all=replace_all
+            cas_warning: str | None = None
+            orig_bytes: bytes | None = None
+            if p.exists() and p.is_file():
+                orig_bytes = p.read_bytes()
+                cur_fp = _file_fingerprint(p, orig_bytes)
+                obs = _get_observed(resolved_key)
+                if obs is not None and obs != cur_fp:
+                    cas_warning = (
+                        f"File changed externally since last read_file (observed mtime/sha={obs}, current={cur_fp})."
                     )
-                    if next_text is None:
-                        return {"ok": False, "error": f"edits[{idx}]: {(err_info or {}).get('error', 'edit failed')}", **(err_info or {})}
-                    updated = next_text
-                    applied += count_done
-                    strategies.append(strategy)
-                _push_undo(resolved_key, raw_bytes)
-                written = _write_text_with_format(p, updated, eol, has_bom)
+                    if strict_cas:
+                        return {
+                            "ok": False,
+                            "path": str(p),
+                            "cas_conflict": True,
+                            "error": cas_warning,
+                        }, False
+
+            diff_text: str | None = None
+            if mode == "edit":
+                if not p.exists():
+                    return {"ok": False, "error": f"File not found for edit: {p}"}, False
+                norm_raw, eol, has_bom, raw_bytes = _read_text_with_format(p)
+                if edits:
+                    updated = norm_raw
+                    applied = 0
+                    strategies: list[str] = []
+                    for idx, item in enumerate(edits):
+                        src = item.get("old_text")
+                        dst = item.get("new_text")
+                        if src is None or dst is None:
+                            return {"ok": False, "error": f"edits[{idx}] requires both old_text and new_text."}, False
+                        next_text, count_done, strategy, err_info = _apply_edit_waterfall(
+                            updated, src, dst, replace_all=replace_all
+                        )
+                        if next_text is None:
+                            return {
+                                "ok": False,
+                                "error": f"edits[{idx}]: {(err_info or {}).get('error', 'edit failed')}",
+                                **(err_info or {}),
+                            }, False
+                        updated = next_text
+                        applied += count_done
+                        strategies.append(strategy)
+                    _push_undo(resolved_key, raw_bytes)
+                    written = _write_text_with_format(p, updated, eol, has_bom)
+                    _record_observed(resolved_key, _file_fingerprint(p, written))
+                    diff_text = _make_unified_diff(norm_raw, updated, p.name)
+                    res: dict[str, Any] = {
+                        "ok": True,
+                        "path": str(p),
+                        "mode": "edit_batch",
+                        "edits_applied": len(edits),
+                        "replacements": applied,
+                        "match_strategies": strategies,
+                        "eol": "CRLF" if eol == "\r\n" else "LF",
+                    }
+                else:
+                    if old_text is None or new_text is None:
+                        return {"ok": False, "error": "mode='edit' requires old_text/new_text or edits=[...]."}, False
+                    updated, count_done, strategy, err_info = _apply_edit_waterfall(
+                        norm_raw, old_text, new_text, replace_all=replace_all
+                    )
+                    if updated is None:
+                        return {"ok": False, **(err_info or {"error": "edit failed"})}, False
+                    _push_undo(resolved_key, raw_bytes)
+                    written = _write_text_with_format(p, updated, eol, has_bom)
+                    _record_observed(resolved_key, _file_fingerprint(p, written))
+                    diff_text = _make_unified_diff(norm_raw, updated, p.name)
+                    res = {
+                        "ok": True,
+                        "path": str(p),
+                        "mode": "edit",
+                        "replacements": count_done,
+                        "match_strategy": strategy,
+                        "eol": "CRLF" if eol == "\r\n" else "LF",
+                    }
+            elif mode == "write":
+                if content is None:
+                    return {"ok": False, "error": "mode='write' requires content."}, False
+                p.parent.mkdir(parents=True, exist_ok=True)
+                eol = "\n"
+                has_bom = False
+                old_norm: str | None = None
+                if orig_bytes is not None:
+                    old_norm, eol, has_bom, _ = _read_text_with_format(p)
+                    _push_undo(resolved_key, orig_bytes)
+                elif "\r\n" in content:
+                    eol = "\r\n"
+                written = _write_text_with_format(p, content, eol, has_bom)
+                resolved_key = str(p.resolve())
                 _record_observed(resolved_key, _file_fingerprint(p, written))
-                diff_text = _make_unified_diff(norm_raw, updated, p.name)
+                if old_norm is not None:
+                    diff_text = _make_unified_diff(old_norm, content.replace("\r\n", "\n"), p.name)
                 res = {
                     "ok": True,
                     "path": str(p),
-                    "mode": "edit_batch",
-                    "edits_applied": len(edits),
-                    "replacements": applied,
-                    "match_strategies": strategies,
+                    "mode": "write",
+                    "bytes": len(written),
                     "eol": "CRLF" if eol == "\r\n" else "LF",
                 }
             else:
-                if old_text is None or new_text is None:
-                    return {"ok": False, "error": "mode='edit' requires old_text/new_text or edits=[...]."}
-                updated, count_done, strategy, err_info = _apply_edit_waterfall(
-                    norm_raw, old_text, new_text, replace_all=replace_all
-                )
-                if updated is None:
-                    return {"ok": False, **(err_info or {"error": "edit failed"})}
-                _push_undo(resolved_key, raw_bytes)
-                written = _write_text_with_format(p, updated, eol, has_bom)
-                _record_observed(resolved_key, _file_fingerprint(p, written))
-                diff_text = _make_unified_diff(norm_raw, updated, p.name)
+                if content is None:
+                    return {"ok": False, "error": "mode='append' requires content."}, False
+                p.parent.mkdir(parents=True, exist_ok=True)
+                eol = "\r\n" if "\r\n" in content else "\n"
+                if orig_bytes is not None:
+                    payload = orig_bytes[3:] if orig_bytes.startswith(b"\xef\xbb\xbf") else orig_bytes
+                    orig_text = payload.decode("utf-8", errors="replace")
+                    crlf_count = orig_text.count("\r\n")
+                    lf_count = orig_text.count("\n") - crlf_count
+                    eol = "\r\n" if crlf_count > lf_count else "\n"
+                    _push_undo(resolved_key, orig_bytes)
+
+                norm_add = content.replace("\r\n", "\n")
+                out_add = norm_add.replace("\n", "\r\n") if eol == "\r\n" else norm_add
+                encoded = out_add.encode("utf-8")
+
+                if orig_bytes is None:
+                    _atomic_write_bytes(p, encoded)
+                    resolved_key = str(p.resolve())
+                    _record_observed(resolved_key, _file_fingerprint(p, encoded))
+                elif len(orig_bytes) <= _STREAMING_FILE_THRESHOLD:
+                    merged = orig_bytes + encoded
+                    _atomic_write_bytes(p, merged)
+                    resolved_key = str(p.resolve())
+                    _record_observed(resolved_key, _file_fingerprint(p, merged))
+                else:
+                    with p.open("ab") as f:
+                        f.write(encoded)
+                    resolved_key = str(p.resolve())
+                    _record_observed(resolved_key, _file_fingerprint(p))
+
                 res = {
                     "ok": True,
                     "path": str(p),
-                    "mode": "edit",
-                    "replacements": count_done,
-                    "match_strategy": strategy,
+                    "mode": "append",
+                    "bytes_appended": len(encoded),
                     "eol": "CRLF" if eol == "\r\n" else "LF",
                 }
-        elif mode == "write":
-            if content is None:
-                return {"ok": False, "error": "mode='write' requires content."}
-            p.parent.mkdir(parents=True, exist_ok=True)
-            eol = "\n"
-            has_bom = False
-            old_norm: str | None = None
-            if orig_bytes is not None:
-                old_norm, eol, has_bom, _ = _read_text_with_format(p)
-                _push_undo(resolved_key, orig_bytes)
-            elif "\r\n" in content:
-                eol = "\r\n"
-            written = _write_text_with_format(p, content, eol, has_bom)
-            resolved_key = str(p.resolve())
-            _record_observed(resolved_key, _file_fingerprint(p, written))
-            if old_norm is not None:
-                diff_text = _make_unified_diff(old_norm, content.replace("\r\n", "\n"), p.name)
-            res = {"ok": True, "path": str(p), "mode": "write", "bytes": len(written), "eol": "CRLF" if eol == "\r\n" else "LF"}
-        else:
-            if content is None:
-                return {"ok": False, "error": "mode='append' requires content."}
-            p.parent.mkdir(parents=True, exist_ok=True)
-            if orig_bytes is not None:
-                _push_undo(resolved_key, orig_bytes)
-            with p.open("ab") as f:
-                encoded = content.encode("utf-8")
-                f.write(encoded)
-            resolved_key = str(p.resolve())
-            _record_observed(resolved_key, _file_fingerprint(p))
-            res = {"ok": True, "path": str(p), "mode": "append", "bytes_appended": len(encoded)}
 
-        if cas_warning:
-            res["cas_warning"] = cas_warning
-        if diff_text:
-            res["diff"] = diff_text
-        if verify:
+            if cas_warning:
+                res["cas_warning"] = cas_warning
+            if diff_text:
+                res["diff"] = diff_text
+            return res, True
+
+        res, should_verify = await asyncio.to_thread(_sync_write_or_edit)
+        if should_verify and verify:
             res["verify"] = await _run_quick_verify(p)
         return res
 
@@ -1034,15 +1265,19 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         glob: str | None = None,
         include_hidden: bool = False,
         literal: bool = False,
+        ignore_case: bool = True,
+        context_lines: int = 0,
         max_results: int = 60,
     ) -> dict[str, Any]:
         """Fast file/content search powered by ripgrep (rg) / fd with automatic Python fallback.
-        Supports glob filtering in both 'content' and 'files' modes, include_hidden=True for dotfiles
-        (auto-excluding .git/__pycache__/node_modules/.venv), and literal=True for fixed-string matching."""
+        Supports glob filtering in both 'content' and 'files' modes, ignore_case (default True),
+        context_lines=0..10 (rg -C equivalent), include_hidden=True for dotfiles
+        (auto-excluding .git/__pycache__/node_modules/.venv/.secrets), and literal=True for fixed-string matching."""
         root_path = Path(root).expanduser()
-        if not root_path.exists():
+        if not await asyncio.to_thread(root_path.exists):
             return {"ok": False, "error": f"Root path not found: {root_path}"}
         max_results = max(1, min(max_results, 300))
+        context_lines = max(0, min(int(context_lines), 10))
 
         rg = shutil.which("rg")
         fd = shutil.which("fd")
@@ -1050,7 +1285,19 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         if mode == "content" and rg:
             if not pattern:
                 return {"ok": False, "error": "pattern is required when mode='content'."}
-            cmd = [rg, "--line-number", "--no-heading", "--color", "never", "--max-count", "10"]
+            per_file_max = max(1, min(max_results, 100))
+            cmd = [
+                rg,
+                "--line-number",
+                "--no-heading",
+                "--color",
+                "never",
+                "--max-count",
+                str(per_file_max),
+                "--ignore-case" if ignore_case else "--case-sensitive",
+            ]
+            if context_lines > 0:
+                cmd.extend(["-C", str(context_lines)])
             if include_hidden:
                 cmd.append("--hidden")
             for skip_d in sorted(TREE_SKIP_DIRS):
@@ -1060,22 +1307,21 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             if glob:
                 cmd.extend(["--glob", glob])
             cmd.extend([pattern, str(root_path)])
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
-            lines = stdout.decode("utf-8", errors="replace").splitlines()
+            rc, out_txt, err_txt = await _run_subprocess_async(cmd, timeout=20.0)
+            lines = out_txt.splitlines()
+            line_cap = max_results * (1 + 2 * context_lines) if context_lines > 0 else max_results
+            line_cap = min(line_cap, 1500)
             return {
-                "ok": proc.returncode in (0, 1),
+                "ok": rc in (0, 1),
                 "engine": "rg",
-                "count": min(len(lines), max_results),
-                "truncated": len(lines) > max_results,
-                "matches": lines[:max_results],
-                "stderr": stderr.decode("utf-8", errors="replace").strip() or None,
+                "count": min(len(lines), line_cap),
+                "truncated": len(lines) > line_cap,
+                "matches": lines[:line_cap],
+                "stderr": err_txt.strip() or None,
             }
 
         if mode == "files" and fd:
-            extra: list[str] = []
+            extra: list[str] = ["--ignore-case" if ignore_case else "--case-sensitive"]
             if include_hidden:
                 extra.append("--hidden")
             for skip_d in sorted(TREE_SKIP_DIRS):
@@ -1091,11 +1337,8 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                     cmd.append("--fixed-strings")
                 cmd.extend([pattern or ".", str(root_path)])
                 post_glob = bool(glob)
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
-            lines = stdout.decode("utf-8", errors="replace").splitlines()
+            rc, out_txt, err_txt = await _run_subprocess_async(cmd, timeout=15.0)
+            lines = out_txt.splitlines()
             if post_glob and glob:
                 filtered: list[str] = []
                 for line in lines:
@@ -1111,57 +1354,85 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             else:
                 truncated = len(lines) >= max_results
             return {
-                "ok": proc.returncode in (0, 1),
+                "ok": rc in (0, 1),
                 "engine": "fd",
                 "count": len(lines),
                 "truncated": truncated,
                 "matches": lines,
-                "stderr": stderr.decode("utf-8", errors="replace").strip() or None,
+                "stderr": err_txt.strip() or None,
             }
 
-        # Fast Python fallback
-        matches: list[str] = []
+        # Fast Python fallback (offloaded to worker thread)
         if mode == "content" and not pattern:
             return {"ok": False, "error": "pattern is required when mode='content'."}
         effective_pat = re.escape(pattern) if literal else (pattern or ".*")
         try:
-            rx = re.compile(effective_pat, re.IGNORECASE)
+            rx = re.compile(effective_pat, re.IGNORECASE if ignore_case else 0)
         except re.error as exc:
             return {"ok": False, "error": f"Invalid regex pattern: {exc}"}
 
-        for dirpath, dirnames, filenames in os.walk(root_path):
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if d not in TREE_SKIP_DIRS and (include_hidden or not d.startswith("."))
-            ]
-            for fname in filenames:
-                if not include_hidden and fname.startswith("."):
-                    continue
-                fpath = Path(dirpath) / fname
-                try:
-                    rel_posix = fpath.relative_to(root_path).as_posix()
-                except Exception:
-                    rel_posix = fname
-                if glob and not (fnmatch.fnmatch(fname, glob) or fnmatch.fnmatch(rel_posix, glob)):
-                    continue
-                if mode == "files":
-                    if not pattern or rx.search(fname) or rx.search(rel_posix):
-                        matches.append(str(fpath))
-                        if len(matches) >= max_results:
-                            return {"ok": True, "engine": "python", "count": len(matches), "truncated": True, "matches": matches}
-                else:
-                    try:
-                        if fpath.stat().st_size > 2 * 1024 * 1024:
-                            continue
-                        for lineno, line in enumerate(fpath.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-                            if rx.search(line):
-                                matches.append(f"{fpath}:{lineno}:{line[:200]}")
-                                if len(matches) >= max_results:
-                                    return {"ok": True, "engine": "python", "count": len(matches), "truncated": True, "matches": matches}
-                    except Exception:
+        def _sync_python_search() -> dict[str, Any]:
+            matches: list[str] = []
+            hit_count = 0
+            for dirpath, dirnames, filenames in os.walk(root_path):
+                dirnames[:] = [
+                    d
+                    for d in dirnames
+                    if d not in TREE_SKIP_DIRS and (include_hidden or not d.startswith("."))
+                ]
+                for fname in filenames:
+                    if not include_hidden and fname.startswith("."):
                         continue
-        return {"ok": True, "engine": "python", "count": len(matches), "truncated": False, "matches": matches}
+                    fpath = Path(dirpath) / fname
+                    try:
+                        rel_posix = fpath.relative_to(root_path).as_posix()
+                    except Exception:
+                        rel_posix = fname
+                    if glob and not (fnmatch.fnmatch(fname, glob) or fnmatch.fnmatch(rel_posix, glob)):
+                        continue
+                    if mode == "files":
+                        if not pattern or rx.search(fname) or rx.search(rel_posix):
+                            matches.append(str(fpath))
+                            if len(matches) >= max_results:
+                                return {"ok": True, "engine": "python", "count": len(matches), "truncated": True, "matches": matches}
+                    else:
+                        try:
+                            if fpath.stat().st_size > 2 * 1024 * 1024:
+                                continue
+                            file_lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                            if context_lines == 0:
+                                for lineno, line in enumerate(file_lines, 1):
+                                    if rx.search(line):
+                                        matches.append(f"{fpath}:{lineno}:{line[:200]}")
+                                        hit_count += 1
+                                        if hit_count >= max_results:
+                                            return {"ok": True, "engine": "python", "count": len(matches), "truncated": True, "matches": matches}
+                            else:
+                                matched_indices = [i for i, ln in enumerate(file_lines) if rx.search(ln)]
+                                if not matched_indices:
+                                    continue
+                                matched_set = set(matched_indices)
+                                emit_indices: set[int] = set()
+                                for idx in matched_indices:
+                                    hit_count += 1
+                                    for j in range(max(0, idx - context_lines), min(len(file_lines), idx + context_lines + 1)):
+                                        emit_indices.add(j)
+                                    if hit_count >= max_results:
+                                        break
+                                prev_i = -1
+                                for idx in sorted(emit_indices):
+                                    if prev_i != -1 and idx > prev_i + 1:
+                                        matches.append("--")
+                                    sep = ":" if idx in matched_set else "-"
+                                    matches.append(f"{fpath}{sep}{idx + 1}{sep}{file_lines[idx][:200]}")
+                                    prev_i = idx
+                                if hit_count >= max_results:
+                                    return {"ok": True, "engine": "python", "count": len(matches), "truncated": True, "matches": matches}
+                        except Exception:
+                            continue
+            return {"ok": True, "engine": "python", "count": len(matches), "truncated": False, "matches": matches}
+
+        return await asyncio.to_thread(_sync_python_search)
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def read_image_fast(
@@ -1182,29 +1453,40 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         quality = max(40, min(quality, 95))
         key = path.strip().lower()
 
+        def _sync_load_and_crop_file(file_path: Path) -> tuple[bytes | None, Image.Image | None, int, str | None]:
+            if not file_path.exists() or not file_path.is_file():
+                return None, None, 0, f"Image not found: {file_path}"
+            raw_bytes = file_path.read_bytes()
+            if crop is None:
+                return raw_bytes, None, len(raw_bytes), None
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                im = ImageOps.exif_transpose(im)
+                cropped_im, crop_err = _apply_crop(im, crop)
+                if crop_err or cropped_im is None:
+                    return None, None, len(raw_bytes), crop_err or "Invalid crop."
+                return None, cropped_im.copy(), len(raw_bytes), None
+
         if key == "clipboard":
             clip = await asyncio.to_thread(ImageGrab.grabclipboard)
             if isinstance(clip, Image.Image):
-                cropped, err = _apply_crop(clip, crop)
+                cropped, err = await asyncio.to_thread(_apply_crop, clip, crop)
                 if err or cropped is None:
                     return ToolResult(content=[TextContent(type="text", text=err or "Invalid crop.")], is_error=True)
                 img_block, summary, meta = await image_pipeline.process_pil_image(
                     cropped, max_edge=max_edge, quality=quality, upload_url=upload_url
                 )
                 label = "clipboard"
-            elif isinstance(clip, list) and clip and Path(clip[0]).is_file():
+            elif isinstance(clip, list) and clip:
                 p_clip = Path(clip[0])
-                raw = p_clip.read_bytes()
-                if crop is not None:
-                    with Image.open(io.BytesIO(raw)) as im:
-                        im = ImageOps.exif_transpose(im)
-                        cropped, err = _apply_crop(im, crop)
-                        if err or cropped is None:
-                            return ToolResult(content=[TextContent(type="text", text=err or "Invalid crop.")], is_error=True)
-                        img_block, summary, meta = await image_pipeline.process_pil_image(
-                            cropped, max_edge=max_edge, quality=quality, upload_url=upload_url, orig_bytes=len(raw)
-                        )
+                raw, cropped_im, orig_len, load_err = await asyncio.to_thread(_sync_load_and_crop_file, p_clip)
+                if load_err:
+                    return ToolResult(content=[TextContent(type="text", text=load_err)], is_error=True)
+                if cropped_im is not None:
+                    img_block, summary, meta = await image_pipeline.process_pil_image(
+                        cropped_im, max_edge=max_edge, quality=quality, upload_url=upload_url, orig_bytes=orig_len
+                    )
                 else:
+                    assert raw is not None
                     img_block, summary, meta = await image_pipeline.process_image_bytes(
                         raw, max_edge=max_edge, quality=quality, upload_url=upload_url
                     )
@@ -1215,8 +1497,11 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                     is_error=True,
                 )
         elif key == "screen":
-            shot = await asyncio.to_thread(ImageGrab.grab, all_screens=all_screens)
-            cropped, err = _apply_crop(shot, crop)
+            def _grab_and_crop_screen() -> tuple[Image.Image | None, str | None]:
+                shot = ImageGrab.grab(all_screens=all_screens)
+                return _apply_crop(shot, crop)
+
+            cropped, err = await asyncio.to_thread(_grab_and_crop_screen)
             if err or cropped is None:
                 return ToolResult(content=[TextContent(type="text", text=err or "Invalid crop.")], is_error=True)
             img_block, summary, meta = await image_pipeline.process_pil_image(
@@ -1225,19 +1510,15 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             label = "screen(all)" if all_screens else "screen"
         else:
             p = Path(path).expanduser()
-            if not p.exists() or not p.is_file():
-                return ToolResult(content=[TextContent(type="text", text=f"Image not found: {p}")], is_error=True)
-            raw = p.read_bytes()
-            if crop is not None:
-                with Image.open(io.BytesIO(raw)) as im:
-                    im = ImageOps.exif_transpose(im)
-                    cropped, err = _apply_crop(im, crop)
-                    if err or cropped is None:
-                        return ToolResult(content=[TextContent(type="text", text=err or "Invalid crop.")], is_error=True)
-                    img_block, summary, meta = await image_pipeline.process_pil_image(
-                        cropped, max_edge=max_edge, quality=quality, upload_url=upload_url, orig_bytes=len(raw)
-                    )
+            raw, cropped_im, orig_len, load_err = await asyncio.to_thread(_sync_load_and_crop_file, p)
+            if load_err:
+                return ToolResult(content=[TextContent(type="text", text=load_err)], is_error=True)
+            if cropped_im is not None:
+                img_block, summary, meta = await image_pipeline.process_pil_image(
+                    cropped_im, max_edge=max_edge, quality=quality, upload_url=upload_url, orig_bytes=orig_len
+                )
             else:
+                assert raw is not None
                 img_block, summary, meta = await image_pipeline.process_image_bytes(
                     raw, max_edge=max_edge, quality=quality, upload_url=upload_url
                 )

@@ -189,17 +189,19 @@ async def main() -> None:
         assert "truncated" in trunc_txt and len(trunc_txt) < 4000, f"Output truncation failed: len={len(trunc_txt)}"
         print(f"[PASS] 3b. Oversized output truncation guardrail: 30000 chars -> {len(trunc_txt)} chars")
 
-        # P0-3 (V4): Timeout polling state machine + zero PS> / marker leakage
+        # P0-3 (V4) & V5 P1-2: Timeout polling state machine + accurate Stopwatch elapsed_ms + close=True
         r_to = await client.call_tool(
             "shell_run",
             {
-                "command": "Write-Output 'poll_part_1'; Start-Sleep -Seconds 3; Write-Output 'poll_part_2'",
+                "command": "Write-Output 'poll_part_1'; Start-Sleep -Milliseconds 2500; Write-Output 'poll_part_2'",
                 "session": "e2e_poll",
-                "timeout_sec": 1.5,
+                "timeout_sec": 1.2,
             },
         )
         d_to = json.loads(r_to.content[0].text)
         assert not d_to["ok"] and d_to.get("timed_out") is True and d_to.get("still_running") is True, f"Expected timeout: {d_to}"
+        # Wait 4s before polling to verify elapsed_ms does NOT include idle wait time!
+        await asyncio.sleep(4.0)
         r_poll = await client.call_tool(
             "shell_run",
             {"command": "", "session": "e2e_poll", "timeout_sec": 5.0},
@@ -213,8 +215,48 @@ async def main() -> None:
             and "poll_part_2" in d_poll["output"]
             and "__LZX_END_" not in d_poll["output"]
             and "PS>" not in d_poll["output"]
-        ), f"V4 P0-3 poll state machine failed: {d_poll}"
-        print(f"[PASS] 3f. V4 P0-3 shell_run timeout poll state machine clean (running=False, exit=0, zero marker/PS> leak)")
+            and 2200.0 <= float(d_poll["elapsed_ms"]) <= 3800.0
+        ), f"V5 P1-2 poll state machine / elapsed_ms failed: {d_poll}"
+
+        r_close = await client.call_tool("shell_run", {"command": "", "session": "e2e_poll", "close": True})
+        d_close = json.loads(r_close.content[0].text)
+        assert d_close["ok"] and d_close.get("closed") is True and d_close.get("was_active") is True, f"V5 P1-2 close failed: {d_close}"
+        print(f"[PASS] 3f. V5 P1-2 poll accurate elapsed_ms={d_poll['elapsed_ms']}ms (after 4s idle) + close=True OK")
+
+        # V5 P3-1: raw_stdin interactive REPL (python -i)
+        r_repl0 = await client.call_tool(
+            "shell_run",
+            {"command": "python -i -q", "session": "e2e_repl", "timeout_sec": 1.2},
+        )
+        d_repl0 = json.loads(r_repl0.content[0].text)
+        assert d_repl0.get("timed_out") is True and d_repl0.get("still_running") is True, f"REPL start failed: {d_repl0}"
+        r_repl1 = await client.call_tool(
+            "shell_run",
+            {"command": "print('REPL_SUM=' + str(19 + 23))", "session": "e2e_repl", "raw_stdin": True, "timeout_sec": 3.0},
+        )
+        d_repl1 = json.loads(r_repl1.content[0].text)
+        assert d_repl1["ok"] and d_repl1.get("raw_stdin") is True and "REPL_SUM=42" in d_repl1["output"], f"V5 P3-1 raw_stdin failed: {d_repl1}"
+        r_repl2 = await client.call_tool(
+            "shell_run",
+            {"command": "exit()", "session": "e2e_repl", "raw_stdin": True, "timeout_sec": 3.0},
+        )
+        d_repl2 = json.loads(r_repl2.content[0].text)
+        assert d_repl2["ok"] and d_repl2.get("running") is False and d_repl2.get("exit_code") == 0, f"V5 P3-1 REPL exit failed: {d_repl2}"
+        await client.call_tool("shell_run", {"command": "", "session": "e2e_repl", "close": True})
+        print("[PASS] 3g. V5 P3-1 shell_run(raw_stdin=True) interactive python -i REPL + clean exit()")
+
+        # V5 P3-2: RTK package install compaction
+        r_pkg = await client.call_tool(
+            "shell_run",
+            {
+                "command": "# uv pip install simulated\n1..25 | ForEach-Object { Write-Output \"Downloading pkg_$_.whl\" }; Write-Output 'Installed 25 packages in 0.8s'",
+                "session": "e2e",
+                "compact": True,
+            },
+        )
+        d_pkg = json.loads(r_pkg.content[0].text)
+        assert d_pkg.get("compacted") is True and "package progress lines folded" in d_pkg["output"] and "Installed 25 packages" in d_pkg["output"], f"V5 P3-2 pkg compact failed: {d_pkg}"
+        print("[PASS] 3h. V5 P3-2 RTK package-install noise folding OK")
 
         # 3c. P1-1 & P1-2 & P2-3 & V4 P0-4/P1-2/P1-3/P2-2/P2-3:
         # LF/CRLF preservation, indent-adaptive edit, zero __pycache__, strict_cas, streaming >1MB, outline, rich docs
@@ -248,7 +290,9 @@ async def main() -> None:
                 pw.write(pf)
 
             ddoc = py_docx.Document()
-            ddoc.add_paragraph("Hello V4 DOCX paragraph")
+            ddoc.add_paragraph("Hello V4 DOCX paragraph 1")
+            ddoc.add_paragraph("Hello V5 DOCX paragraph 2")
+            ddoc.add_paragraph("Hello V5 DOCX paragraph 3")
             tbl = ddoc.add_table(rows=1, cols=2)
             tbl.cell(0, 0).text = "ColA"
             tbl.cell(0, 1).text = "ColB"
@@ -259,7 +303,28 @@ async def main() -> None:
             ws.title = "Metrics"
             for r_i in range(1, 16):
                 ws.append([f"row_{r_i}", r_i * 10])
+            ws2 = wb.create_sheet("Summary")
+            ws2.append(["Key", "Val", "Note"])
+            ws2.append(["CPU", 42, "ok"])
+            ws2.append(["MEM", 88, "warn"])
+            ws2.append(["NET", 12, "good"])
             wb.save(xlsx_path)
+
+            c_path = str(tmp_dir / "driver.c")
+            Path(c_path).write_text(
+                "struct SensorCfg {\n    int id;\n};\n\nstatic int init_sensor(int bus) {\n    if (bus < 0) {\n        return -1;\n    }\n    return 0;\n}\n",
+                encoding="utf-8",
+            )
+            md_path = str(tmp_dir / "guide.md")
+            Path(md_path).write_text(
+                "# Top Title\nIntro\n```bash\n# not a heading\n```\n## Section One\nText\n### Sub A\nMore\n",
+                encoding="utf-8",
+            )
+            multi_hit_path = str(tmp_dir / "many_hits.txt")
+            Path(multi_hit_path).write_text(
+                "\n".join(f"item_{i} CaseToken_{i}" if i % 2 == 0 else f"item_{i} casetoken_{i}" for i in range(1, 16)) + "\n",
+                encoding="utf-8",
+            )
 
             # Read first to register CAS observation
             await client.call_tool("read_file", {"path": edit_path})
@@ -307,33 +372,55 @@ async def main() -> None:
             assert d_undo["ok"] and d_undo["mode"] == "undo"
             assert "alpha = 1\n" in Path(edit_path).read_text(encoding="utf-8")
 
-            # V4 P2-2: outline=True for Python and PowerShell
+            # V4 P2-2 & V5 P3-2: outline=True for Python, PowerShell, C, and Markdown
             r_out_py = await client.call_tool("read_file", {"path": edit_path, "outline": True})
             d_out_py = json.loads(r_out_py.content[0].text)
             assert d_out_py["ok"] and d_out_py["mode"] == "outline" and "def demo(x)" in d_out_py["outline"], f"V4 P2-2 py outline failed: {d_out_py}"
             r_out_ps = await client.call_tool("read_file", {"path": r"D:\projects\lzx-remote-mcp\scripts\status.ps1", "outline": True})
             d_out_ps = json.loads(r_out_ps.content[0].text)
             assert d_out_ps["ok"] and d_out_ps["symbol_count"] >= 2, f"V4 P2-2 ps1 outline failed: {d_out_ps}"
+            r_out_c = await client.call_tool("read_file", {"path": c_path, "outline": True})
+            d_out_c = json.loads(r_out_c.content[0].text)
+            c_names = [s["name"] for s in d_out_c.get("symbols", [])]
+            assert d_out_c["ok"] and "SensorCfg" in c_names and "init_sensor" in c_names and "if" not in c_names, f"V5 P3-2 C outline failed: {d_out_c}"
+            r_out_md = await client.call_tool("read_file", {"path": md_path, "outline": True})
+            d_out_md = json.loads(r_out_md.content[0].text)
+            md_names = [s["name"] for s in d_out_md.get("symbols", [])]
+            assert d_out_md["ok"] and md_names == ["Top Title", "Section One", "Sub A"], f"V5 P3-2 MD outline failed: {d_out_md}"
 
             # V4 P1-2: streaming read for >1MB file
             r_big = await client.call_tool("read_file", {"path": big_path, "start_line": 5, "max_lines": 10})
             d_big = json.loads(r_big.content[0].text)
             assert d_big["ok"] and d_big.get("streaming") is True and d_big["start_line"] == 5 and d_big["end_line"] == 14, f"V4 P1-2 streaming failed: {d_big}"
 
-            # V4 P0-2 & P2-3: rich document extraction + pagination
+            # V4 P0-2 & P2-3 & V5 P2-3: rich document extraction + docx pagination + xlsx#Sheet!Range
             r_pdf = await client.call_tool("read_file", {"path": pdf_path, "start_line": 1, "max_lines": 1})
             d_pdf = json.loads(r_pdf.content[0].text)
             assert d_pdf["ok"] and d_pdf["type"] == "pdf" and d_pdf["pages"] == 2 and d_pdf["end_page"] == 1 and d_pdf["has_more"] is True, f"V4 PDF failed: {d_pdf}"
 
-            r_docx = await client.call_tool("read_file", {"path": docx_path})
+            r_docx = await client.call_tool("read_file", {"path": docx_path, "start_line": 1, "max_lines": 2})
             d_docx = json.loads(r_docx.content[0].text)
-            assert d_docx["ok"] and d_docx["type"] == "docx" and "Hello V4 DOCX" in d_docx["content"] and "ColA | ColB" in d_docx["content"], f"V4 DOCX failed: {d_docx}"
+            assert d_docx["ok"] and d_docx["type"] == "docx" and d_docx["total_blocks"] == 4 and d_docx["has_more"] is True and "paragraph 2" in d_docx["content"], f"V5 DOCX page 1 failed: {d_docx}"
+            r_docx2 = await client.call_tool("read_file", {"path": docx_path, "start_line": 3, "max_lines": 5})
+            d_docx2 = json.loads(r_docx2.content[0].text)
+            assert d_docx2["ok"] and d_docx2["has_more"] is False and "ColA | ColB" in d_docx2["content"], f"V5 DOCX page 2 failed: {d_docx2}"
 
             r_xlsx = await client.call_tool("read_file", {"path": xlsx_path, "start_line": 6, "max_lines": 5})
             d_xlsx = json.loads(r_xlsx.content[0].text)
             assert d_xlsx["ok"] and d_xlsx["type"] == "xlsx" and "row_6" in d_xlsx["content"] and "row_10" in d_xlsx["content"] and d_xlsx["has_more"] is True, f"V4 XLSX failed: {d_xlsx}"
 
-            # CRLF preservation + reverse tail + batch read
+            r_xlsx_rng = await client.call_tool("read_file", {"path": f"{xlsx_path}#Summary!A1:C3"})
+            d_xlsx_rng = json.loads(r_xlsx_rng.content[0].text)
+            assert (
+                d_xlsx_rng["ok"]
+                and d_xlsx_rng.get("selected_sheet") == "Summary"
+                and d_xlsx_rng.get("range") == "A1:C3"
+                and "CPU | 42 | ok" in d_xlsx_rng["content"]
+                and "NET" not in d_xlsx_rng["content"]
+                and "Metrics" not in d_xlsx_rng["content"]
+            ), f"V5 P2-3 xlsx#Sheet!Range failed: {d_xlsx_rng}"
+
+            # CRLF preservation + V5 P1-3 append CRLF/atomic/undo + reverse tail + batch read
             r_crlf = await client.call_tool(
                 "write_or_edit_file",
                 {"path": crlf_path, "mode": "edit", "old_text": "line2", "new_text": "line2_edited"},
@@ -341,6 +428,31 @@ async def main() -> None:
             d_crlf = json.loads(r_crlf.content[0].text)
             assert d_crlf["ok"] and d_crlf["eol"] == "CRLF"
             assert b"\r\n" in Path(crlf_path).read_bytes(), "CRLF was not preserved!"
+
+            r_app = await client.call_tool(
+                "write_or_edit_file",
+                {"path": crlf_path, "mode": "append", "content": "line6\nline7\n"},
+            )
+            d_app = json.loads(r_app.content[0].text)
+            raw_after_app = Path(crlf_path).read_bytes()
+            assert d_app["ok"] and d_app.get("eol") == "CRLF" and b"\n" not in raw_after_app.replace(b"\r\n", b""), f"V5 P1-3 append CRLF polluted: {d_app}"
+            r_app_undo = await client.call_tool("write_or_edit_file", {"path": crlf_path, "mode": "undo"})
+            assert json.loads(r_app_undo.content[0].text)["ok"] and b"line6" not in Path(crlf_path).read_bytes(), "V5 P1-3 append undo failed"
+
+            # V5 P2-1: search_files ignore_case + context_lines + >10 hits in single file
+            r_sf_ci = await client.call_tool(
+                "search_files",
+                {"root": str(tmp_dir), "pattern": "CaseToken", "ignore_case": True, "max_results": 30},
+            )
+            d_sf_ci = json.loads(r_sf_ci.content[0].text)
+            assert d_sf_ci["ok"] and d_sf_ci["count"] == 15, f"V5 P2-1 >10 hits / ignore_case=True failed: {d_sf_ci}"
+
+            r_sf_cs = await client.call_tool(
+                "search_files",
+                {"root": str(tmp_dir), "pattern": "CaseToken", "ignore_case": False, "context_lines": 1, "max_results": 30},
+            )
+            d_sf_cs = json.loads(r_sf_cs.content[0].text)
+            assert d_sf_cs["ok"] and any("CaseToken_2" in m for m in d_sf_cs["matches"]) and any("-" in m for m in d_sf_cs["matches"]), f"V5 P2-1 case-sensitive/context failed: {d_sf_cs}"
 
             r_tail = await client.call_tool("read_file", {"path": crlf_path, "start_line": -2})
             d_tail = json.loads(r_tail.content[0].text)
@@ -350,11 +462,18 @@ async def main() -> None:
             d_multi = json.loads(r_multi.content[0].text)
             assert d_multi["ok"] and d_multi["mode"] == "batch" and d_multi["count"] == 2
 
+            # V5 P2-2: .secrets skipped in tree + docs_present includes docs/PROGRESS.md
             r_tree = await client.call_tool("read_file", {"path": r"D:\projects\lzx-remote-mcp", "depth": 2})
             d_tree = json.loads(r_tree.content[0].text)
-            assert d_tree["ok"] and d_tree["type"] == "directory" and "[DIR]" in d_tree["tree"] and "project_context" in d_tree
+            assert (
+                d_tree["ok"]
+                and d_tree["type"] == "directory"
+                and "[DIR]" in d_tree["tree"]
+                and ".secrets" not in d_tree["tree"]
+                and "docs/PROGRESS.md" in d_tree.get("project_context", {}).get("docs_present", [])
+            ), f"V5 P2-2 tree/.secrets/docs_present failed: {d_tree}"
 
-            print("[PASS] 3c. V4 file engine: zero-pycache verify, indent-adaptive, strict_cas, streaming >1MB, outline, PDF/DOCX/XLSX pagination")
+            print("[PASS] 3c. V5 file/search engine: CRLF append+undo, >10 hits+ignore_case+context, .secrets skip, .c/.md outline, DOCX/XLSX#Sheet!Range")
         finally:
             import shutil as _shutil
             _shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -374,7 +493,14 @@ async def main() -> None:
         d_sf_hid = json.loads(r_sf_hid.content[0].text)
         assert d_sf_hid["ok"] and any(m.endswith(".gitignore") for m in d_sf_hid["matches"]), f"P0-2 hidden miss: {d_sf_hid}"
         assert not any("__pycache__" in m for m in d_sf_hid["matches"]), f"V4 P1-5 __pycache__ leaked: {d_sf_hid}"
-        print(f"[PASS] 3e. P0-2/V4 P1-5 search_files(glob='*.py' -> {d_sf_py['count']} .py only, include_hidden excludes __pycache__)")
+
+        r_sf_sec = await client.call_tool(
+            "search_files",
+            {"root": r"D:\projects\lzx-remote-mcp", "pattern": "secrets", "mode": "files", "include_hidden": True},
+        )
+        d_sf_sec = json.loads(r_sf_sec.content[0].text)
+        assert not any(".secrets" in m for m in d_sf_sec.get("matches", [])), f"V5 P2-2 .secrets leaked in search_files: {d_sf_sec}"
+        print(f"[PASS] 3e. V5 P2-2 search_files(glob='*.py' -> {d_sf_py['count']} .py, include_hidden excludes __pycache__ & .secrets)")
 
         r_int = await client.call_tool("shell_run", {"command": "", "session": "e2e", "interrupt": True})
         assert '"interrupted":true' in r_int.content[0].text.replace(" ", "") and "lzx-remote-mcp" in r_int.content[0].text
@@ -417,16 +543,18 @@ async def main() -> None:
         finally:
             os.unlink(img_path)
 
-        # 5. Declarative subsystem discovery (P0-3 cache), dispatch, P1-3 Serena auto-session, P2-1 pipeline
-        r_search = await client.call_tool("search", {"query": "list_windows codex_list_tabs"})
+        # 5. Declarative subsystem discovery (P0-3 cache + V5 P0-1 browser_codex_user_tabs & codex_finalize), dispatch, P1-3 Serena auto-session, P2-1 pipeline
+        r_search = await client.call_tool("search", {"query": "user_tabs"})
         search_txt = r_search.content[0].text
-        assert "desktop_list_windows" in search_txt or "browser_codex_list_tabs" in search_txt, f"search unexpected: {search_txt[:300]}"
+        assert "browser_codex_user_tabs" in search_txt, f"V5 P0-1 browser_codex_user_tabs missing: {search_txt[:300]}"
+        r_search_fin = await client.call_tool("search", {"query": "finalize"})
+        assert "browser_codex_finalize" in r_search_fin.content[0].text, "browser_codex_finalize missing!"
 
         t_cached = time.perf_counter()
         r_schema = await client.call_tool("get_schema", {"tool_name": "desktop_list_windows"})
         cached_ms = (time.perf_counter() - t_cached) * 1000
         assert '"ok":true' in r_schema.content[0].text.replace(" ", "")
-        print(f"[PASS] 5. P0-3 subtool cache get_schema in {cached_ms:.1f}ms")
+        print(f"[PASS] 5. V5 P0-1 browser_codex_user_tabs discovered + subtool cache get_schema in {cached_ms:.1f}ms")
 
         # P2-1: local multi-step pipeline in 1 RTT + V4 P2-1 variable passing + V4 P1-5 partial error semantics
         r_pipe = await client.call_tool(
@@ -487,13 +615,24 @@ async def main() -> None:
         assert not getattr(r_serena_act, "is_error", False) and "session" not in serena_act_txt.lower()[:80], f"P1-3 Serena auto-session failed: {serena_act_txt[:300]}"
         print(f"[PASS] 5b. P1-3 lazy Serena auto-session (serena_activate_project without session param): OK ({len(serena_act_txt)} chars)")
 
-    # P3-1: Verify enhanced /healthz fields
+    # P3-1 / V5 P3-3: Verify enhanced /healthz fields including cua_warmed
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as hc:
         rh = await hc.get("/healthz")
         assert rh.status_code == 200
         hz = rh.json()
-        assert hz["ok"] and "conpty" in hz and hz["cached_subtools"] > 0 and hz["serena"]["session_ready"] is True, f"P3-1 /healthz incomplete: {hz}"
-        print(f"[PASS] 6. P3-1 /healthz enhanced: cached_subtools={hz['cached_subtools']}, conpty_active={hz['conpty']['active_sessions']}, serena_session_ready={hz['serena']['session_ready']}")
+        assert (
+            hz["ok"]
+            and "conpty" in hz
+            and "e2e_poll" not in hz["conpty"]["session_names"]
+            and hz["cached_subtools"] >= 52
+            and "cua_warmed" in hz
+            and hz["serena"]["session_ready"] is True
+        ), f"V5 /healthz incomplete: {hz}"
+        print(
+            f"[PASS] 6. V5 /healthz enhanced: cached_subtools={hz['cached_subtools']}, "
+            f"cua_warmed={hz['cua_warmed']} ({hz.get('cua_warmup_ms')}ms), "
+            f"conpty_active={hz['conpty']['active_sessions']}, serena_session_ready={hz['serena']['session_ready']}"
+        )
 
     # Clean up test session & revoke test tokens (with client_secret per RFC 7009)
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as hc:

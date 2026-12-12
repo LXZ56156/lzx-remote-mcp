@@ -58,6 +58,18 @@
   - **P3 运维加固与公网 24 项深度模拟验收**：
     - `scripts/status.ps1` 增加根实例唯一性、孤儿 `ssh.exe` 识别与近 5 分钟 `tunnel.log` 端口转发健康检测。
     - 初始化本地 Git 仓库（严格忽略 `.secrets/`、`logs/`、`.venv/`）；扩充 `scripts/e2e_verify.py` 17 项全过；另通过公网入口 `https://lzx-mcp-hk.duckdns.org/mcp` 完成 24 项网页端深度模拟压测（并发 5 路读 636 ms、中文/Here-String、双轮询、并发会话零阻塞 673 ms、CUA 2 步变量管线 104.9 ms、Serena 2 步 LSP 管线），**0 缺陷通过**。
-- [ ] **M7（规划已落盘）：V4 真机深度审计与 V5 终极优化路线图（2026-12-12，详见 `docs/OPTIMIZATION_ROADMAP_V5.md`）**
-  - 完成 V4（`1aea9b4`）全链路实测、网关源码逐行审计与 Desktop Commander v0.3.5 同机对比，已同步更新云端 `local-agent-workflow` 技能至 V4 全能力基线。
-  - 待落地重点：P0 补齐 `codex_user_tabs` 激活 `browser_codex_claim_tab`；P1 统一 Win32 Job Object 托管网关子进程、修复 `shell_run` 轮询 `elapsed_ms` 并新增 `close=True`、修复 `append` CRLF/原子写及彻底异步化剩余同步 I/O；P2 升级 `search_files`（`ignore_case`/`context_lines`/动态 `--max-count`）、`.secrets` 过滤与 `.docx`/`.xlsx#Sheet!Range` 闭环；P3 补齐 `raw_stdin` 交互式 REPL、`.c/.h/.cpp/.md` 大纲、RTK 降噪扩展与 `codex-cua` 静默预热。
+- [x] **M7：V5 终极优化全量落地与公网多轮深度模拟审计通过（2026-12-12，详见 `docs/OPTIMIZATION_ROADMAP_V5.md`）**
+  - **P0/P1 全部落地并验收**：
+    - `configs/lzx/codex-browser-allowlist.json`：补齐 `codex_user_tabs` 与深度审计发现缺失的 `codex_finalize`（浏览器子工具 14 → 16，总缓存子工具 53，对外顶层严格维持 8 工具），完整打通用户 Edge 标签接管与释放闭环。
+    - `gateway/win_job.py`：抽取公共 Win32 `KILL_ON_JOB_CLOSE` Job Object 模块并接入 `gateway/server.py` 与 `scripts/tunnel_supervisor.pyw`；强杀网关实测 `codex-browser-bridge.exe`/`node.exe`/`serena.exe`/`pwsh.exe`/`OpenConsole.exe` **0 残留（100% 同步回收）**。
+    - `gateway/shell_pool.py`：内置 PowerShell `[Diagnostics.Stopwatch]` 精确计时（2.5s 命令空等 4s 后轮询实测 `2517.0 ms`）、新增 `close=True` 无重建释放会话、`raw_stdin=True` 交互式 REPL（`python -i` 与 `Read-Host` 实测通过）。
+    - `gateway/core_tools.py`：`mode="append"` 实现 CRLF/LF 自适应规范化 + ≤1 MB 原子写 + 完整 `undo`；全量异步卸载磁盘读写、目录树、PIL 裁剪与语法校验并加 `_STATE_LOCK` 保护（5 路并发 `read_image_fast(crop)` 下 `/healthz` 仅 **8.1 ms**）。
+  - **P2/P3 全部落地并验收**：
+    - `search_files` 统一 `rg`/`fd`/Python 三分支 `ignore_case`、新增 `context_lines=0..10`、取消 `--max-count 10` 硬限制；`.secrets` 加入 `TREE_SKIP_DIRS` 全链路防泄密；`docs_present` 增补 `GEMINI.md`/`docs/PROGRESS.md`/`.agent/rules`。
+    - `.docx` 支持块分页（`total_blocks`/`start_block`/`end_block`/`has_more`）；`.xlsx` 支持 `#Sheet` / `#Sheet!A1:D50` / `#'Sales Data'!A1:C2` 锚点精准区域读取；`outline=True` 扩展 `.c/.h/.cpp/.hpp` 与 `.md`（跳过 fenced code block）；RTK 降噪扩展至包安装、`git diff` 与编译/Lint 诊断。
+  - **公网深度模拟审计额外挖出并根治的 4 个深层问题**：
+    1. 修复 `pythonw.exe` 无控制台下 `create_subprocess_exec` 缺失 `stdin=DEVNULL` 间歇性触发 `[WinError 6] 句柄无效` 的严重隐患（`core_tools.py` + `server.py` 双重兜底）。
+    2. 发现 `desktop_computer_use_status` 仅预热 Node 壳未拉起 `@oai/sky` 原生二进制，升级后台静默预热为 `desktop_list_windows`，公网首次桌面调用由 **7295 ms → 306 ms**，`call_subtool` 2 步管线由 **6377 ms → 78.2 ms**。
+    3. 补齐 `codex_finalize` 白名单，闭合接管用户标签后的释放路径。
+    4. 为 `call_subtool(steps=...)` 新增 `$prev.num` / `$prev.int` 提取语法，单 RTT 3 步浏览器管线（`create_tab` → `evaluate` → `close_tab`）实测 **316 ms**。
+  - **全量回归**：公网 `https://lzx-mcp-hk.duckdns.org` 全量 `scripts/e2e_verify.py` 20 项 100% 通过，30 项深度压测全部达标。

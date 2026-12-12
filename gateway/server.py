@@ -23,6 +23,8 @@ if sys.platform == "win32":
         flags = int(kwargs.get("creationflags", 0) or 0)
         if not (flags & _CREATE_NEW_CONSOLE):
             kwargs["creationflags"] = flags | _CREATE_NO_WINDOW
+        if sys.stdin is None and kwargs.get("stdin") is None and len(args) < 4:
+            kwargs["stdin"] = subprocess.DEVNULL
         return _orig_popen_init(self, *args, **kwargs)
 
     subprocess.Popen.__init__ = _silent_popen_init  # type: ignore[method-assign]
@@ -57,6 +59,7 @@ from .image_middleware import ImageOptimizationMiddleware, ImagePipeline
 from .lazy_serena import LazySerenaManager, build_lazy_serena_server
 from .oauth_provider import PersistentNonRotatingOAuthProvider
 from .shell_pool import ConPTYShellPool
+from .win_job import bind_current_process_to_kill_on_close_job
 
 _LOG_DIR = PROJECT_ROOT / "logs"
 _LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -86,9 +89,10 @@ SUBTOOL_CALL_ANNOTATIONS = ToolAnnotations(
 )
 
 _STEP_REF_RE = re.compile(
-    r"\$(?:steps\[(-?\d+)\]|prev)\.(text|json)((?:\.[A-Za-z_][A-Za-z0-9_-]*|\[-?\d+\])*)"
+    r"\$(?:steps\[(-?\d+)\]|prev)\.(text|json|int|num)((?:\.[A-Za-z_][A-Za-z0-9_-]*|\[-?\d+\])*)"
 )
 _PATH_TOKEN_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_-]*)|\[(-?\d+)\]")
+_FIRST_INT_RE = re.compile(r"-?\d+")
 
 
 def _eval_step_ref(match: re.Match[str], step_outputs: list[dict[str, Any]]) -> Any:
@@ -105,6 +109,14 @@ def _eval_step_ref(match: re.Match[str], step_outputs: list[dict[str, Any]]) -> 
         if path_expr:
             raise ValueError(f"Cannot traverse path '{path_expr}' on .text reference '{match.group(0)}'.")
         return entry["text"]
+
+    if kind in ("int", "num"):
+        if path_expr:
+            raise ValueError(f"Cannot traverse path '{path_expr}' on .{kind} reference '{match.group(0)}'.")
+        m_num = _FIRST_INT_RE.search(entry["text"])
+        if not m_num:
+            raise ValueError(f"No integer found in step {idx} output for reference '{match.group(0)}'.")
+        return int(m_num.group(0)) if kind == "int" else m_num.group(0)
 
     val = entry.get("json")
     if val is None:
@@ -186,13 +198,39 @@ def build_gateway() -> FastMCP:
             idle_timeout_sec=SERENA_IDLE_TIMEOUT_SEC,
         )
 
+    cua_mounted = False
+    cua_warmed = False
+    cua_warmup_ms: float | None = None
+    cua_warmup_task: asyncio.Task[None] | None = None
+
     @asynccontextmanager
     async def gateway_lifespan(_server: FastMCP):
+        nonlocal cua_warmup_task
         shell_pool.start_reaper()
+        if cua_mounted:
+            async def _warmup_cua() -> None:
+                nonlocal cua_warmed, cua_warmup_ms
+                try:
+                    await asyncio.sleep(3.0)
+                    t_w = time.perf_counter()
+                    # Call desktop_list_windows (read-only) to fully warm both the Node MCP wrapper
+                    # and the underlying @oai/sky native binary so first user call is <200ms.
+                    await sub_hub.call_tool("desktop_list_windows", {})
+                    cua_warmed = True
+                    cua_warmup_ms = round((time.perf_counter() - t_w) * 1000, 1)
+                    log.info("codex-cua full silent warmup completed in %.1f ms", cua_warmup_ms)
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    log.warning("codex-cua silent warmup skipped: %s", exc)
+
+            cua_warmup_task = asyncio.create_task(_warmup_cua(), name="codex-cua-warmup")
         try:
             yield
         finally:
             log.info("Shutting down LZX Remote MCP Gateway resources...")
+            if cua_warmup_task is not None and not cua_warmup_task.done():
+                cua_warmup_task.cancel()
             shell_pool.close_all()
             if serena_manager is not None:
                 await serena_manager.shutdown()
@@ -203,13 +241,13 @@ def build_gateway() -> FastMCP:
         instructions=(
             "LZX self-hosted Windows 11 Remote MCP Gateway (8 tools). "
             "Use direct tools for everyday work: "
-            "shell_run (persistent ConPTY, clean multi-line PowerShell, clean timeout polling, RTK-style compact output), "
-            "read_file (line pagination, >1MB streaming, start_line<0 reverse tail, outline=True <5ms AST/regex code skeleton, paths=[...] batch read, recursive directory tree with git context, and paginated .pdf/.docx/.xlsx extraction), "
-            "write_or_edit_file (atomic os.replace writes, LF/CRLF & BOM preservation, indent-adaptive whitespace-tolerant fallback, CAS warning / strict_cas, mode='undo' rollback, unified diff + zero-disk syntax verify), "
-            "search_files (rg/fd with glob, include_hidden, literal, auto-excluding .git/__pycache__/node_modules/.venv), and "
+            "shell_run (persistent ConPTY, clean multi-line PowerShell, accurate Stopwatch elapsed_ms, clean timeout polling, raw_stdin=True interactive REPL, close=True session release, RTK-style compact output for tests/installs/git diff/builds), "
+            "read_file (line pagination, >1MB streaming, start_line<0 reverse tail, outline=True <5ms AST/regex/Markdown skeleton for .py/.ts/.js/.go/.rs/.ps1/.c/.cpp/.md, paths=[...] batch read, recursive directory tree with git context & .secrets skip, and paginated .pdf/.docx/.xlsx including '#Sheet!A1:D50' ranges), "
+            "write_or_edit_file (atomic os.replace writes & CRLF-safe append, LF/CRLF & BOM preservation, indent-adaptive whitespace-tolerant fallback, CAS warning / strict_cas, mode='undo' rollback, unified diff + zero-disk syntax verify), "
+            "search_files (rg/fd/Python with unified ignore_case, context_lines=0..10, dynamic max-count, glob, include_hidden, literal, auto-excluding .git/__pycache__/node_modules/.venv/.secrets), and "
             "read_image_fast (direct WebP + 10-min HTTPS short URL for files, 'clipboard', or 'screen' with optional crop=[x,y,w,h] & all_screens). "
             "Use search, get_schema, and call_subtool (supports single tool_name or multi-step local pipeline via steps=[{tool_name, arguments}] with $steps[i].text / $steps[i].json.a.b[0] / $prev.json.xxx variable passing) "
-            "to invoke allowlisted Edge browser (browser_*), desktop CUA (desktop_*), and lazy Serena LSP (serena_*, session auto-injected) tools."
+            "to invoke allowlisted Edge browser (browser_*, including browser_codex_user_tabs + browser_codex_claim_tab), desktop CUA (desktop_*), and lazy Serena LSP (serena_*, session auto-injected) tools."
         ),
         auth=oauth_provider,
         middleware=[ImageOptimizationMiddleware(image_pipeline)],
@@ -247,6 +285,7 @@ def build_gateway() -> FastMCP:
             name="codex-cua",
         )
         sub_hub.mount(cua_proxy, namespace="desktop")
+        cua_mounted = True
         mounted_subsystems.append("codex-cua(14)")
         log.info("Mounted codex-cua into subsystem hub")
     else:
@@ -350,7 +389,8 @@ def build_gateway() -> FastMCP:
         """Invoke an allowlisted subtool (browser_*, desktop_*, or serena_*) using structured JSON arguments,
         OR execute a multi-step local pipeline in a single RTT via steps=[{tool_name, arguments}, ...].
         Pipeline arguments support referencing prior step outputs via $steps[i].text, $steps[i].json.a.b[0],
-        $prev.text, or $prev.json.xxx (preserving native JSON types when used as a standalone value).
+        $steps[i].int (first integer as int), $steps[i].num (first integer as string, e.g. browser tab_id),
+        or $prev.* equivalents (preserving native JSON types when used as a standalone value).
         Use search and get_schema first if unsure of exact names or parameter schemas."""
         _, tool_map = await get_subtools_cached(refresh=False)
 
@@ -471,6 +511,8 @@ def build_gateway() -> FastMCP:
                 "public_base_url": PUBLIC_BASE_URL,
                 "subsystems": mounted_subsystems,
                 "cached_subtools": len(subtools_cache_list) if subtools_cache_list is not None else 0,
+                "cua_warmed": cua_warmed,
+                "cua_warmup_ms": cua_warmup_ms,
                 "conpty": shell_pool.status(),
                 "serena": serena_manager.status() if serena_manager else None,
             }
@@ -484,6 +526,7 @@ def main() -> None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    bind_current_process_to_kill_on_close_job(logger=log)
     mcp = build_gateway()
     app = mcp.http_app(
         path="/mcp",

@@ -12,6 +12,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(r"D:\projects\lzx-remote-mcp")
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from gateway.win_job import assign_process_to_job, create_kill_on_close_job
+
 LOG_DIR = ROOT / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -32,44 +37,6 @@ MUTEX_NAME = "Global\\LZX-RemoteMCP-Tunnel-Supervisor-Mutex"
 LOCAL_MUTEX_NAME = "Local\\LZX-RemoteMCP-Tunnel-Supervisor-Mutex"
 
 ERROR_ALREADY_EXISTS = 183
-JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-JobObjectExtendedLimitInformation = 9
-
-
-class _IO_COUNTERS(ctypes.Structure):
-    _fields_ = [
-        ("ReadOperationCount", ctypes.c_uint64),
-        ("WriteOperationCount", ctypes.c_uint64),
-        ("OtherOperationCount", ctypes.c_uint64),
-        ("ReadTransferCount", ctypes.c_uint64),
-        ("WriteTransferCount", ctypes.c_uint64),
-        ("OtherTransferCount", ctypes.c_uint64),
-    ]
-
-
-class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-    _fields_ = [
-        ("PerProcessUserTimeLimit", ctypes.c_int64),
-        ("PerJobUserTimeLimit", ctypes.c_int64),
-        ("LimitFlags", wintypes.DWORD),
-        ("MinimumWorkingSetSize", ctypes.c_size_t),
-        ("MaximumWorkingSetSize", ctypes.c_size_t),
-        ("ActiveProcessLimit", wintypes.DWORD),
-        ("Affinity", ctypes.c_size_t),
-        ("PriorityClass", wintypes.DWORD),
-        ("SchedulingClass", wintypes.DWORD),
-    ]
-
-
-class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-    _fields_ = [
-        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-        ("IoInfo", _IO_COUNTERS),
-        ("ProcessMemoryLimit", ctypes.c_size_t),
-        ("JobMemoryLimit", ctypes.c_size_t),
-        ("PeakProcessMemoryUsed", ctypes.c_size_t),
-        ("PeakJobMemoryUsed", ctypes.c_size_t),
-    ]
 
 
 def acquire_single_instance_mutex() -> int | None:
@@ -91,61 +58,6 @@ def acquire_single_instance_mutex() -> int | None:
                 return None
             return int(handle)
     return 1
-
-
-def create_kill_on_close_job() -> int | None:
-    """Create a Win32 Job Object with KILL_ON_JOB_CLOSE so child ssh.exe dies with supervisor."""
-    if sys.platform != "win32":
-        return None
-    try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-        kernel32.SetInformationJobObject.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_int,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-        ]
-        kernel32.SetInformationJobObject.restype = wintypes.BOOL
-
-        job = kernel32.CreateJobObjectW(None, None)
-        if not job:
-            logger.warning("CreateJobObjectW failed (err=%d)", ctypes.get_last_error())
-            return None
-
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        ok = kernel32.SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-        )
-        if not ok:
-            logger.warning("SetInformationJobObject failed (err=%d)", ctypes.get_last_error())
-            kernel32.CloseHandle(job)
-            return None
-        return int(job)
-    except Exception as exc:
-        logger.warning("Job Object setup skipped: %s", exc)
-        return None
-
-
-def assign_process_to_job(job_handle: int | None, proc: subprocess.Popen[str]) -> None:
-    if not job_handle or sys.platform != "win32":
-        return
-    try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-        proc_handle = getattr(proc, "_handle", None)
-        if proc_handle:
-            ok = kernel32.AssignProcessToJobObject(wintypes.HANDLE(job_handle), wintypes.HANDLE(int(proc_handle)))
-            if not ok:
-                logger.warning("AssignProcessToJobObject failed for pid=%s (err=%d)", proc.pid, ctypes.get_last_error())
-    except Exception as exc:
-        logger.warning("AssignProcessToJobObject error: %s", exc)
 
 
 def cleanup_orphan_tunnel_ssh() -> int:
@@ -194,7 +106,7 @@ def main() -> None:
     if mutex_handle is None:
         return
 
-    job_handle = create_kill_on_close_job()
+    job_handle = create_kill_on_close_job(logger=logger)
     cleanup_orphan_tunnel_ssh()
 
     ssh = find_ssh()
@@ -229,7 +141,7 @@ def main() -> None:
                 errors="replace",
                 creationflags=CREATE_NO_WINDOW,
             )
-            assign_process_to_job(job_handle, proc)
+            assign_process_to_job(job_handle, proc, logger=logger)
             assert proc.stdout is not None
             for line in proc.stdout:
                 line = line.strip()

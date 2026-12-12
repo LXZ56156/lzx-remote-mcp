@@ -22,7 +22,7 @@
 3. **复用本地已有王牌组件**：
    - 桌面操控直接复用本地 `codex-cua`（`@jellyfish-p/codex-computer-use-mcp`，底层 `@oai/sky`），不另装 `windows-mcp-server` / `Windows-MCP`。
    - 浏览器自动化直接复用本地 `codex-browser`（Edge 真实登录态 + 全程真后台 `CODEX_BRIDGE_NO_AUTO_FOREGROUND=1`）+ `agent-browser`（隔离兜底），不另装 `Playwright MCP`。
-4. **65+ 工具上下文防爆与 Gemini 安全策略兼容**：严禁将 `codex-browser`（65 工具）或 `codex-cua`（14 工具）裸暴露给 Gemini 网页端，且**禁止暴露接收任意 `code` 字符串执行代码的工具**（如 `execute(code=...)` / `run_python_batch(code=...)`，会被 Gemini 平台安全策略拦截）。必须经过 **白名单裁剪（`codex-browser` 65→14，见 `configs/lzx/codex-browser-allowlist.json`）+ 5 个高频直通工具 + 3 个声明式发现/路由元工具（`search`、`get_schema`、`call_subtool`）**，对外总暴露精确控制在 **8 个工具**。
+4. **65+ 工具上下文防爆与 Gemini 安全策略兼容**：严禁将 `codex-browser`（65 工具）或 `codex-cua`（14 工具）裸暴露给 Gemini 网页端，且**禁止暴露接收任意 `code` 字符串执行代码的工具**（如 `execute(code=...)` / `run_python_batch(code=...)`，会被 Gemini 平台安全策略拦截）。必须经过 **白名单裁剪（`codex-browser` 65→16，见 `configs/lzx/codex-browser-allowlist.json`）+ 5 个高频直通工具 + 3 个声明式发现/路由元工具（`search`、`get_schema`、`call_subtool`）**，对外总暴露精确控制在 **8 个工具**。
 5. **Gemini Web 协议硬约束**：
    - 仅使用 Streamable HTTP（MCP `2025-03-26` 至 `2025-11-25`）；
    - TLS 必须 `key_type p256`（完整证书链，公网 IPv4）；

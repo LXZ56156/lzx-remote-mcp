@@ -47,14 +47,23 @@ def strip_ansi(text: str) -> str:
 
 
 TEST_CMD_RE = re.compile(r"(?i)\b(pytest|vitest|jest|unittest|npm\s+test|pnpm\s+test)\b")
+PKG_INSTALL_CMD_RE = re.compile(r"(?i)\b(uv\s+(add|sync|pip|tool)|pip3?\s+install|npm\s+(install|i|ci)|pnpm\s+(install|add)|yarn\s+(install|add))\b")
+GIT_DIFF_CMD_RE = re.compile(r"(?i)\bgit\s+(diff|show)\b")
+LINT_BUILD_CMD_RE = re.compile(r"(?i)\b(ruff|tsc|gcc|g\+\+|clang|make|cmake|mypy|pyright|cargo)\b")
+
 ERROR_SIGNAL_RE = re.compile(
-    r"(?i)(^FAILED\b|\bERROR\b|\bException\b|\bTraceback\b|\bAssertionError\b|\bSyntaxError\b|\bFATAL\b|^\s*E\s{2,}|^={3,}.*(FAILED|ERRORS|short test summary))"
+    r"(?i)(^FAILED\b|\bERROR\b|\bException\b|\bTraceback\b|\bAssertionError\b|\bSyntaxError\b|\bFATAL\b"
+    r"|^\s*E\s{2,}|^={3,}.*(FAILED|ERRORS|short test summary)"
+    r"|\berror\s+TS\d+\b|:\d+:\d+:\s*(error|warning)\b|\bwarning:\s|\berror:\s)"
 )
 PASSED_NOISE_RE = re.compile(r"(?i)(^\s*(PASSED|ok\b|✓|✔|\.\s*$)|::.*PASSED\s*(\[\s*\d+%\])?$)")
+PKG_NOISE_RE = re.compile(
+    r"(?i)(^\s*(Downloading|Installing|Collecting|Using cached|Requirement already satisfied|Prepared|Resolved|Built|Fetching|Resolving|Unpacking|npm http|added \d+ packages)\b|[━█▓░]{4,})"
+)
 
 
 def compact_command_output(command: str, text: str, max_chars: int = 16000) -> tuple[str, bool, bool]:
-    """RTK-inspired output compactor: suppress verbose passing/progress noise, surface failures & tracebacks.
+    """RTK-inspired output compactor: suppress verbose passing/install/diff noise, surface failures & diagnostics.
     Returns (output_text, truncated, compacted)."""
     if not text:
         return text, False, False
@@ -80,6 +89,70 @@ def compact_command_output(command: str, text: str, max_chars: int = 16000) -> t
             text = "\n".join(out_lines)
             compacted = True
             lines = out_lines
+
+    elif PKG_INSTALL_CMD_RE.search(command) and len(lines) > 20:
+        out_lines = []
+        folded = 0
+        for line in lines:
+            if PKG_NOISE_RE.search(line) and not ERROR_SIGNAL_RE.search(line):
+                folded += 1
+                if folded <= 2:
+                    out_lines.append(line)
+                continue
+            if folded > 2:
+                out_lines.append(f"... [{folded - 2} package progress lines folded; pass compact=False for raw output] ...")
+            folded = 0
+            out_lines.append(line)
+        if folded > 2:
+            out_lines.append(f"... [{folded - 2} package progress lines folded; pass compact=False for raw output] ...")
+        if len(out_lines) < len(lines):
+            text = "\n".join(out_lines)
+            compacted = True
+            lines = out_lines
+
+    elif GIT_DIFF_CMD_RE.search(command) and len(lines) > 80:
+        out_lines = []
+        ctx_run = 0
+        for line in lines:
+            is_meta_or_change = (
+                line.startswith(("diff --git ", "--- ", "+++ ", "@@ ", "+", "-", "index ", "new file", "deleted file", "commit ", "Author:", "Date:"))
+            )
+            if not is_meta_or_change:
+                ctx_run += 1
+                if ctx_run <= 2:
+                    out_lines.append(line)
+                continue
+            if ctx_run > 2:
+                out_lines.append(f"... [{ctx_run - 2} unchanged diff context lines folded] ...")
+            ctx_run = 0
+            out_lines.append(line)
+        if ctx_run > 2:
+            out_lines.append(f"... [{ctx_run - 2} unchanged diff context lines folded] ...")
+        if len(out_lines) < len(lines):
+            text = "\n".join(out_lines)
+            compacted = True
+            lines = out_lines
+
+    elif LINT_BUILD_CMD_RE.search(command) and len(lines) > 40:
+        diag_indices = [i for i, ln in enumerate(lines) if ERROR_SIGNAL_RE.search(ln)]
+        if diag_indices and len(diag_indices) < len(lines) // 2:
+            keep: set[int] = set(range(min(5, len(lines))))
+            for idx in diag_indices:
+                for j in range(max(0, idx - 1), min(len(lines), idx + 3)):
+                    keep.add(j)
+            for idx in range(max(0, len(lines) - 8), len(lines)):
+                keep.add(idx)
+            focused_lines: list[str] = []
+            prev = -1
+            for idx in sorted(keep):
+                if prev != -1 and idx > prev + 1:
+                    focused_lines.append(f"... [{idx - prev - 1} build/lint info lines folded; pass compact=False for raw output] ...")
+                focused_lines.append(lines[idx])
+                prev = idx
+            if len(focused_lines) < len(lines):
+                text = "\n".join(focused_lines)
+                compacted = True
+                lines = focused_lines
 
     if len(text) <= max_chars:
         return text, False, compacted
@@ -295,10 +368,19 @@ class ConPTYShellPool:
         timeout_sec: float = 35.0,
         reset: bool = False,
         interrupt: bool = False,
+        close: bool = False,
+        raw_stdin: bool = False,
         max_output_chars: int = 16000,
         compact: bool = True,
     ) -> dict[str, Any]:
-        if command:
+        if close:
+            existing = self._sessions.pop(session, None)
+            if existing is not None:
+                existing.close()
+                return {"ok": True, "session": session, "closed": True, "was_active": True}
+            return {"ok": True, "session": session, "closed": True, "was_active": False}
+
+        if command and not raw_stdin:
             blocked = check_command_safety(command)
             if blocked:
                 return {"ok": False, "session": session, "error": blocked}
@@ -318,6 +400,69 @@ class ConPTYShellPool:
                     "ok": True,
                     "session": session,
                     "interrupted": True,
+                    "cwd": sess.cwd,
+                    "truncated": truncated,
+                    "output": out_text,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                }
+
+            if raw_stdin:
+                # Write raw stdin directly to an interactive process (python -i, gdb, ssh, y/n prompts)
+                sess.proc.write(command + "\r\n")
+                wait_window = min(timeout_sec, 5.0)
+                deadline = time.perf_counter() + wait_window
+                raw_delta = ""
+                last_data_at: float | None = None
+                while time.perf_counter() < deadline:
+                    chunk = sess.drain_buffer()
+                    if chunk:
+                        raw_delta += chunk
+                        if sess.active_token:
+                            sess.active_captured += chunk
+                        last_data_at = time.perf_counter()
+
+                        if sess.active_token and sess.active_end_re and sess.active_start_marker:
+                            clean_now = strip_ansi(sess.active_captured)
+                            idx = clean_now.find(sess.active_start_marker)
+                            after_start = clean_now[idx + len(sess.active_start_marker):] if idx != -1 else clean_now
+                            if after_start.startswith("\n"):
+                                after_start = after_start[1:]
+                            m = sess.active_end_re.search(after_start)
+                            if m:
+                                raw_body = strip_ansi(raw_delta)
+                                m_delta = sess.active_end_re.search(raw_body)
+                                if m_delta:
+                                    raw_body = raw_body[:m_delta.start()]
+                                out_text, truncated = truncate_output(raw_body.strip(), max_output_chars)
+                                exit_code = int(m.group(1))
+                                cmd_elapsed_ms = round(float(int(m.group(2))), 1)
+                                new_cwd = m.group(3).replace("\n", "").strip()
+                                sess.cwd = new_cwd
+                                sess.last_used = time.time()
+                                sess.clear_active()
+                                return {
+                                    "ok": exit_code == 0,
+                                    "session": session,
+                                    "raw_stdin": True,
+                                    "running": False,
+                                    "exit_code": exit_code,
+                                    "cwd": new_cwd,
+                                    "elapsed_ms": cmd_elapsed_ms,
+                                    "truncated": truncated,
+                                    "output": out_text,
+                                }
+                    elif last_data_at is not None and (time.perf_counter() - last_data_at) >= 0.3:
+                        break
+                    await asyncio.sleep(0.03)
+
+                sess.last_used = time.time()
+                clean_delta = strip_ansi(raw_delta).strip()
+                out_text, truncated = truncate_output(clean_delta, max_output_chars)
+                return {
+                    "ok": True,
+                    "session": session,
+                    "raw_stdin": True,
+                    "running": sess.proc.isalive(),
                     "cwd": sess.cwd,
                     "truncated": truncated,
                     "output": out_text,
@@ -349,14 +494,10 @@ class ConPTYShellPool:
                                 body, truncated = truncate_output(raw_body, max_output_chars)
                                 compacted = False
                             exit_code = int(m.group(1))
-                            new_cwd = m.group(2).replace("\n", "").strip()
+                            cmd_elapsed_ms = round(float(int(m.group(2))), 1)
+                            new_cwd = m.group(3).replace("\n", "").strip()
                             sess.cwd = new_cwd
                             sess.last_used = time.time()
-                            total_elapsed_ms = (
-                                round((time.perf_counter() - sess.active_started_at) * 1000, 1)
-                                if sess.active_started_at
-                                else round((time.perf_counter() - t0) * 1000, 1)
-                            )
                             sess.clear_active()
                             res: dict[str, Any] = {
                                 "ok": exit_code == 0,
@@ -364,7 +505,7 @@ class ConPTYShellPool:
                                 "running": False,
                                 "exit_code": exit_code,
                                 "cwd": new_cwd,
-                                "elapsed_ms": total_elapsed_ms,
+                                "elapsed_ms": cmd_elapsed_ms,
                                 "truncated": truncated,
                                 "output": body,
                             }
@@ -420,6 +561,7 @@ class ConPTYShellPool:
             wrapper_lines.extend(
                 [
                     f"Write-Output ('__LZX_START_' + '{token}__')",
+                    "$__lzx_sw = [Diagnostics.Stopwatch]::StartNew()",
                     "try {",
                     f"  . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{user_b64}'))))",
                     "  $__lzx_ok = $?",
@@ -428,7 +570,8 @@ class ConPTYShellPool:
                     "  [Console]::Error.WriteLine($_.ToString())",
                     "  $__lzx_rc = 1",
                     "}",
-                    f"Write-Output (('__LZX_END_' + '{token}__:') + $__lzx_rc + ':' + (Get-Location).Path + (':__LZX_EOL_' + '{token}__'))",
+                    "$__lzx_sw.Stop()",
+                    f"Write-Output (('__LZX_END_' + '{token}__:') + $__lzx_rc + ':' + $__lzx_sw.ElapsedMilliseconds + ':' + (Get-Location).Path + (':__LZX_EOL_' + '{token}__'))",
                 ]
             )
             outer_b64 = base64.b64encode("\n".join(wrapper_lines).encode("utf-8")).decode("ascii")
@@ -441,7 +584,7 @@ class ConPTYShellPool:
             captured = ""
             deadline = time.perf_counter() + timeout_sec
             end_re = re.compile(
-                rf"{re.escape(end_marker)}:(-?\d+):(.*?):{re.escape(eol_marker)}",
+                rf"{re.escape(end_marker)}:(-?\d+):(\d+):(.*?):{re.escape(eol_marker)}",
                 re.DOTALL,
             )
 
@@ -464,7 +607,8 @@ class ConPTYShellPool:
                                 body, truncated = truncate_output(raw_body, max_output_chars)
                                 compacted = False
                             exit_code = int(m.group(1))
-                            new_cwd = m.group(2).replace("\n", "").strip()
+                            cmd_elapsed_ms = round(float(int(m.group(2))), 1)
+                            new_cwd = m.group(3).replace("\n", "").strip()
                             sess.cwd = new_cwd
                             sess.last_used = time.time()
                             res: dict[str, Any] = {
@@ -472,7 +616,7 @@ class ConPTYShellPool:
                                 "session": session,
                                 "exit_code": exit_code,
                                 "cwd": new_cwd,
-                                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                                "elapsed_ms": cmd_elapsed_ms,
                                 "truncated": truncated,
                                 "output": body,
                             }
