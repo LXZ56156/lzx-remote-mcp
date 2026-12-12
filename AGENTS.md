@@ -14,6 +14,7 @@
   - `docs/OPTIMIZATION_ROADMAP_V4.md`：V3 真机全量审计暴露的 P0/P1 缺陷、与 Desktop Commander v0.3.5 实测对比及 V4 媲美本地 Agent 极致优化路线图（已归档落地）。
   - `docs/OPTIMIZATION_ROADMAP_V5.md`：V4 真机深度审计与源码逐行体检暴露的 P0–P3 缺陷、与 Desktop Commander v0.3.5 全面对比及 V5 终极优化方案（已归档落地）。
   - `docs/OPTIMIZATION_ROADMAP_V6.md`：V5 真机深度审计与源码体检暴露的 P0–P2 缺陷、与 Desktop Commander v0.3.5 最新并测对比及 V6 极致优化路线图（已归档落地）。
+  - `docs/OPTIMIZATION_ROADMAP_V7.md`：V6 源码深度审计暴露的 P0–P2 缺陷、与 Desktop Commander v0.3.5 全面对比及 V7 并发/安全/观测性全量加固报告（已归档落地）。
   - `configs/`：服务端与客户端配置模板（不含明文密钥）。
 
 ## 2. 不可违背的架构红线（Hard Constraints）
@@ -38,5 +39,5 @@
 ## 3. 工程执行规范
 
 - 改动 VPS 防火墙、systemd 服务或 Windows 服务前，先备份现有配置并保留明确回滚命令。
-- 每次功能开发或部署节点完成后，必须先跑验收探针（TLS P-256 校验、OAuth 发现端点、`/mcp` 握手、ConPTY 会话持久性、WebP 双模看图延迟）并记录实测结果，再更新 `docs/PROGRESS.md`。
+- 每次功能开发或部署节点完成后，必须先跑本地单元测试（`tests/test_v7_unit.py`）与公网验收探针（`scripts/e2e_verify.py`：TLS P-256 校验、OAuth 发现端点、`/mcp` 握手、ConPTY 会话持久性、WebP 双模看图延迟与 `/healthz` 遥测）并记录实测结果，再更新 `docs/PROGRESS.md`。
 - 始终使用简体中文撰写文档与汇报，保留技术术语与路径原文。

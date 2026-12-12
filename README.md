@@ -9,9 +9,9 @@
 - **图片提速 30–200 倍 + 剪贴板/桌面对话直达**：全局 `ImageOptimizationMiddleware` 与 `read_image_fast` 支持本地图片、`clipboard`（`Win+Shift+S` 剪贴板）与 `screen`（直出 WebP 跳过 PNG 中转，支持 `crop=[x,y,w,h]` 与 `all_screens`），编码低至 **60–70 ms**，直连 `38.175.199.237` 上传并返回 10 分钟 TTL `https://lzx-mcp-hk.duckdns.org/i/<id>.webp` 临时短链（`systemd timer` 每 5 分钟自动清理）。
 - **上下文极简 + 本地 Agent 级 V7 体验（精确暴露 8 个工具，节省 93%+ Token 且 100% 兼容 Gemini 安全策略）**：
   - **5 个高频直通工具**：
-    - `shell_run`：持久 ConPTY（移除 `PSReadLine` + UTF-8 Base64 点源单行执行，多行/引号/here-string/局部变量零回显零丢行）+ PowerShell `[Diagnostics.Stopwatch]` 精确计时 + 干净超时轮询 + `raw_stdin=True` 交互式 REPL（`python -i` / `Read-Host`）+ `interrupt=True` Ctrl+C + `close=True` 立即释放会话 + RTK 风格 `compact=True` 输出降噪（测试/包安装/`git diff`/编译告警）+ 30 分钟闲置 GC；
-    - `read_file`：行号分页 + >1 MB 流式切片防 OOM + `start_line < 0` 反向 tail + `outline=True` `<5 ms` AST/正则/Markdown 代码大纲（`.py/.ts/.js/.go/.rs/.ps1/.c/.h/.cpp/.hpp/.md`）+ `paths=[...]` 单次 RTT 批量读 + 递归目录树（自动跳过 `.git`/`.venv`/`__pycache__`/`.secrets` 并附带 `git status`/提交/文档索引）+ 分页 `.pdf`/`.docx`/`.xlsx`（支持 `#Sheet!A1:D50` 锚点区间）抽取；
-    - `write_or_edit_file`：原子 `os.replace` 写入 + LF/CRLF 与 UTF-8 BOM 原样保留（含 CRLF-safe `append`）+ 精确/缩进自适应空白容错匹配瀑布（失败返回 `closest_match` diff）+ 原子批改 `edits` + CAS 并发告警/`strict_cas=True` 硬拦截 + 20 步 `mode="undo"` 一键回滚 + 3 行 unified diff 与零落盘 `.py`/`.json`/`.toml`/`.yaml`/`.js` 语法校验；
+    - `shell_run`：持久 ConPTY（移除 `PSReadLine` + UTF-8 Base64 点源单行执行，多行/引号/here-string/局部变量零回显零丢行）+ `$LASTEXITCODE=$null` 安全兼容 + PowerShell `[Diagnostics.Stopwatch]` 精确计时 + 2 MB 滚动轮询缓冲 + `raw_stdin=True` 交互式 REPL（双分支回显剥离）+ 无锁即时 `interrupt=True` Ctrl+C 与 `close=True` 释放会话 + 池级 `asyncio.Lock` 防并发重复拉起 + RTK 风格 `compact=True` 输出降噪 + 30 分钟闲置 GC；
+    - `read_file`：行号分页 + >1 MB 流式切片防 OOM + `start_line < 0` 反向 tail + `outline=True` `<5 ms` AST/正则/Markdown 代码大纲（`.py/.ts/.js/.go/.rs/.ps1/.c/.h/.cpp/.hpp/.md`）+ `paths=[...]` `asyncio.gather` 真并发批量读 + 8 KB 二进制嗅探拦截 + `.secrets/` 路径硬防护 + 递归目录树（附带 `git status`/提交/文档索引）+ 分页 `.pdf`/`.docx`/`.xlsx`（支持 `#Sheet!A1:D50` 锚点区间）抽取；
+    - `write_or_edit_file`：原子 `os.replace` 写入（含 Windows `PermissionError` 指数退避重试）+ `.secrets/` 路径硬防护 + LF/CRLF 与 UTF-8 BOM 原样保留（含 CRLF-safe `append`）+ 精确/缩进自适应空白容错匹配瀑布（失败返回 `closest_match` diff）+ 原子批改 `edits` + CAS 并发告警/`strict_cas=True` 硬拦截 + 20 步 `mode="undo"` 一键回滚 + 3 行 unified diff 与零落盘 `.py`/`.json`/`.toml`/`.yaml`/`.js` 语法校验；
     - `search_files`：`rg`/`fd`/Python 三引擎统一支持 `ignore_case`、`context_lines=0..10`、动态 `--max-count`、`glob`、`include_hidden=True` 与 `literal=True`（全链路自动排除 `.secrets` 与构建噪音目录）；
     - `read_image_fast`：全异步双模 WebP + 短链读图（支持文件/`clipboard`/`screen`/`crop`/`all_screens`）。
   - **3 个声明式子系统路由元工具**（`search`、`get_schema`、`call_subtool`）：子工具元数据常驻内存缓存（53 子工具，`get_schema` 实测 ~10 ms）；`call_subtool` 支持单工具调用与 `steps=[...]` 单次 RTT 本地多步管线（支持 `$steps[i].json.a.b[0]` / `$prev.json.xxx` / `$prev.num` / `$prev.int` 变量传递）；收纳裁剪版 `codex-browser`（65 → 16，含 `codex_user_tabs` / `codex_claim_tab` / `codex_finalize` 完整标签接管释放闭环，后台静默不抢焦点）、后台静默全预热的 `codex-cua`（14，首次公网调用 ~306 ms）以及 **零唤醒懒加载 + 自动 `session` 注入 + 15 分钟闲置自动回收的 `Serena`**（23 个 LSP 语义工具）。
@@ -33,6 +33,7 @@ D:\projects\lzx-remote-mcp\
 │   ├── OPTIMIZATION_ROADMAP_V4.md   # V3 真机审计 Bug 清单、DC 对比与 V4 极致优化路线图
 │   ├── OPTIMIZATION_ROADMAP_V5.md   # V4 深度审计、DC 全面对比与 V5 终极优化路线图（已闭环）
 │   ├── OPTIMIZATION_ROADMAP_V6.md   # V5 真机深度审计、DC 最新并测对比与 V6 极致优化路线图（已闭环）
+│   ├── OPTIMIZATION_ROADMAP_V7.md   # V6 源码深度审计、DC v0.3.5 全面对比与 V7 并发/安全/观测性加固报告（已闭环）
 │   └── PROGRESS.md                  # 阶段进度与全量验收记录
 ├── configs/
 │   ├── zgo-hk/
@@ -48,9 +49,11 @@ D:\projects\lzx-remote-mcp\
 │   ├── oauth_provider.py            # SQLite 持久化 OAuth 2.1 + Non-rotating + 防爆破限流
 │   ├── image_middleware.py          # 全局 WebP 压缩 + /i/ 短链双模中间件
 │   ├── shell_pool.py                # 持久 ConPTY Shell 池（Stopwatch 计时、raw_stdin REPL、close、RTK 降噪、30m GC）
-│   ├── core_tools.py                # 5 个高频直通工具（全异步 V5 读写/大纲/富文档/批改/检索/看图）+ ToolAnnotations
+│   ├── core_tools.py                # 5 个高频直通工具（全异步 V7 读写/大纲/富文档/批改/检索/看图/.secrets 防护/二进制嗅探）+ ToolAnnotations
 │   ├── lazy_serena.py               # Serena 零唤醒懒加载 + 自动 session 注入 + 15m 闲置回收
-│   └── server.py                    # 主入口、子工具缓存、steps 变量管线、CUA 静默预热、1800s 会话回收与 /healthz
+│   └── server.py                    # 主入口、53 子工具缓存、steps 变量管线、8 工具全量活跃度与 /healthz RSS/调用遥测
+├── tests/
+│   └── test_v7_unit.py              # V7 核心逻辑本地单元测试套件（8/8 PASS）
 ├── scripts/                         # 运维、自启与端到端验收脚本
 │   ├── install-autostart.ps1        # 注册无窗口 pythonw 计划任务（开机/登录自启）
 │   ├── uninstall-autostart.ps1      # 卸载计划任务
@@ -65,4 +68,5 @@ D:\projects\lzx-remote-mcp\
 - **查看运行状态与证书有效期**：双击 `scripts\status.cmd` 或终端运行 `.\scripts\status.ps1`。
 - **复制 OAuth 授权口令（不回显）**：运行 `.\scripts\status.cmd -CopyPasscode`（或 `.\scripts\status.ps1 -CopyPasscode`）。
 - **Gemini 网页端接入**：打开 `https://gemini.google.com` → **Settings → Connected Apps → Custom apps**，填入 `https://lzx-mcp-hk.duckdns.org/mcp`，在授权确认页粘贴口令批准即可。
-- **公网全链路自检**：运行 `.\gateway\.venv\Scripts\python.exe .\scripts\e2e_verify.py`。
+- **公网全链路自检**：运行 `.\gateway\.venv\Scripts\python.exe .\scripts\e2e_verify.py`（22/22 项）。
+- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（8/8 项）。

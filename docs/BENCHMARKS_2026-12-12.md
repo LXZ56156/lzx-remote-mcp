@@ -36,3 +36,19 @@
 | 原版 DC `read_file`（含 `structuredContent` 重复） | 8,975.8 KB | **23,929.5 KB** | 0 ms | 基线（超 20 MB 上限） | ~5.8 s |
 | Pillow `1536px WebP q=80` | **127.6 KB** | **170.1 KB** | 558.3 ms | **-99.3%（140×）** | **~41 ms** |
 | Pillow `1280px WebP q=78` | **82.4 KB** | **109.8 KB** | 340.1 ms | **-99.5%（218×）** | **~27 ms** |
+
+## 4. V7 生产实测与公网 E2E 基准（2026-12-12 13:36）
+
+采集入口：`https://lzx-mcp-hk.duckdns.org`（公网 HTTPS 全链路，`scripts/e2e_verify.py` 22/22 PASS + `tests/test_v7_unit.py` 8/8 PASS）。
+
+| 测试项 | 实测结果 | 说明 |
+| :--- | :--- | :--- |
+| 本地单元测试（`tests/test_v7_unit.py`） | **8/8 PASS（1.957 s）** | 覆盖 `PermissionError` 重试、二进制嗅探、`.secrets/` 防护、缩进容错、REPL 回显、并发 `get_or_create`、`$LASTEXITCODE=$null`、Win64 RSS |
+| 公网全链路 E2E（`scripts/e2e_verify.py`） | **22/22 PASS（60.47 s）** | 包含 `5d` V7 回归项与 `/healthz` 遥测断言 |
+| V7 `$LASTEXITCODE = $null`（含冷建会话） | **1,461 ms（exit_code=0）** | 零卡死、零超时，同步通过二进制与 `.secrets/` 拦截验证 |
+| ConPTY 6s 长命令 / Stopwatch 精确轮询 | **6.20 s / 2,520.0 ms** | 空等 4s 后轮询仍精确还原 2.5s 命令真实执行耗时 |
+| `read_image_fast(screen)` 桌面对话直达 | **52.7 KB WebP / 650 ms** | 直出 WebP 跳过 PNG 中转 |
+| `read_image_fast` 双模读图 + 短链上传 | **9.4 KB WebP / 334 ms** | 短链 `/i/<id>.webp` 公网 HTTP `200` |
+| `get_schema`（内存缓存命中） | **208.8 ms（含公网 RTT）** | 53 子工具全量内存缓存 |
+| `call_subtool` CUA 变量传递 / 2 步 CUA+Browser 管线 | **73.1 ms / 450.3 ms** | 单次 RTT 串联多步子工具调用 |
+| 重启后 `/healthz` 实时遥测 | **RSS `101.4 MB`，`conpty_active=0`** | `gateway.server` / `tunnel_supervisor` / `ssh.exe` 均 1 实例，孤儿 `0` |
