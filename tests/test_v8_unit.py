@@ -1048,6 +1048,114 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             t_stop.cancel()
         self.assertFalse(p_local_down.killed)
 
+    def test_v12_watchdog_traffic_guard_compact_inline_and_fd_files_only(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        import threading
+        from gateway.core_tools import register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.shell_pool import ConPTYShellPool, compact_command_output
+
+        # 1. Watchdog must NOT kill tunnel when local gateway tool_calls_total is actively increasing
+        ts_path = ROOT / "scripts" / "tunnel_supervisor.pyw"
+        loader = importlib.machinery.SourceFileLoader("tunnel_supervisor_v12_ut", str(ts_path))
+        spec = importlib.util.spec_from_loader("tunnel_supervisor_v12_ut", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.pid = 88888
+                self.killed = False
+
+            def poll(self):
+                return 1 if self.killed else None
+
+            def kill(self) -> None:
+                self.killed = True
+
+        # 1a. Active traffic incrementing -> never kill even if public probe fails repeatedly
+        p_busy = _FakeProc()
+        stop_busy = threading.Event()
+        call_counter = {"n": 10}
+
+        def _busy_local():
+            call_counter["n"] += 1
+            return True, call_counter["n"]
+
+        t_busy = threading.Timer(0.10, stop_busy.set)
+        t_busy.start()
+        try:
+            mod._run_tunnel_watchdog(
+                p_busy,
+                stop_busy,
+                local_activity_probe=_busy_local,
+                public_detail_probe=lambda: (False, None, "TimeoutError: timed out"),
+                grace_sec=0.01,
+                interval_sec=0.02,
+                fail_threshold=3,
+            )
+        finally:
+            t_busy.cancel()
+        self.assertFalse(p_busy.killed)
+
+        # 1b. HTTP 502 from Caddy triggers fast kill at min(2, fail_threshold) even when fail_threshold=3
+        p_502 = _FakeProc()
+        stop_502 = threading.Event()
+        pub_calls = {"n": 0}
+
+        def _pub_502():
+            pub_calls["n"] += 1
+            return False, 502, "HTTP 502"
+
+        mod._run_tunnel_watchdog(
+            p_502,
+            stop_502,
+            local_activity_probe=lambda: (True, 100),
+            public_detail_probe=_pub_502,
+            grace_sec=0.01,
+            interval_sec=0.01,
+            fail_threshold=3,
+        )
+        self.assertTrue(p_502.killed)
+        self.assertEqual(pub_calls["n"], 2)
+
+        # 2. PASSED_NOISE_RE folds inline 'test_foo (...) ... Executing <Task ...> took 0.xxx seconds'
+        inline_lines = [
+            f"test_async_{i:02d} (test_mod.TestCls.test_async_{i:02d}) ... Executing <Task finished name='Task-{i}' coro=<foo()> result=None> took 0.204 seconds"
+            for i in range(30)
+        ]
+        inline_lines.append("Ran 30 tests in 2.345s")
+        comp_txt, trunc, comp = compact_command_output(
+            "python -m unittest discover -s tests -v", "\n".join(inline_lines), max_chars=16000
+        )
+        self.assertTrue(comp)
+        self.assertFalse(trunc)
+        self.assertIn("folded", comp_txt)
+
+        # 3. search_files(mode='files') returns files only (no directories even under fd)
+        from fastmcp import FastMCP
+
+        with tempfile.TemporaryDirectory(prefix="lzx_v12_fd_") as td:
+            sub = Path(td) / "subdir_only"
+            sub.mkdir()
+            f1 = sub / "hello.txt"
+            f1.write_text("hi", encoding="utf-8")
+            mcp = FastMCP("ut-v12-search")
+            pool = ConPTYShellPool()
+            pipe = ImagePipeline(public_base_url="https://example.test", upload_token="tok")
+            try:
+                register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+                tool_obj = asyncio.run(mcp.get_tool("search_files"))
+                res = asyncio.run(tool_obj.fn(root=td, mode="files"))
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["count"], 1)
+                self.assertTrue(res["matches"][0].endswith("hello.txt"))
+            finally:
+                asyncio.run(pipe.aclose())
+                pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

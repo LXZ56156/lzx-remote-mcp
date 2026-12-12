@@ -98,7 +98,7 @@ ERROR_SIGNAL_RE = re.compile(
 PASSED_NOISE_RE = re.compile(
     r"(?i)(^\s*(PASSED|ok\b|✓|✔|\.\s*$)|::.*PASSED\s*(\[\s*\d+%\])?$"
     r"|^test_\S+.*\.\.\.\s*ok\s*$"
-    r"|^Executing <Task\s+.*took\s+\d+\.\d+\s+seconds\s*$)"
+    r"|^(?:test_\S+.*\.\.\.\s*)?Executing <Task\s+.*took\s+\d+\.\d+\s+seconds\s*$)"
 )
 PKG_NOISE_RE = re.compile(
     r"(?i)(^\s*(Downloading|Installing|Collecting|Using cached|Requirement already satisfied|Prepared|Resolved|Built|Fetching|Resolving|Unpacking|npm http|added \d+ packages)\b|[━█▓░]{4,})"
@@ -755,7 +755,13 @@ class ConPTYShellPool:
                     after_s = sess.get_active_after_start()
                     partial_raw = after_s[sess.active_polled_clean_offset:].strip()
                     sess.active_polled_clean_offset = len(after_s)
-                    out_text, truncated = truncate_output(partial_raw, max_output_chars)
+                    if sess.active_compact:
+                        out_text, truncated, poll_compacted = compact_command_output(
+                            sess.active_command, partial_raw, max_output_chars
+                        )
+                    else:
+                        out_text, truncated = truncate_output(partial_raw, max_output_chars)
+                        poll_compacted = False
                     if sess._closed or not sess.proc.isalive():
                         sess.clear_active()
                         return {
@@ -770,7 +776,7 @@ class ConPTYShellPool:
                             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                             "hint": f"Shell session '{session}' exited or was closed during execution. Next call will automatically spawn a fresh session.",
                         }
-                    return {
+                    poll_res: dict[str, Any] = {
                         "ok": True,
                         "session": session,
                         "running": True,
@@ -780,6 +786,9 @@ class ConPTYShellPool:
                         "output": out_text,
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                     }
+                    if poll_compacted:
+                        poll_res["compacted"] = True
+                    return poll_res
 
                 pre_pending = strip_ansi(sess.drain_buffer())
                 await asyncio.sleep(min(timeout_sec, 1.0))
@@ -944,7 +953,11 @@ class ConPTYShellPool:
 
             after_start_final = sess.get_active_after_start()
             partial_raw = after_start_final.strip()
-            partial, truncated = truncate_output(partial_raw, max_output_chars)
+            if compact:
+                partial, truncated, timeout_compacted = compact_command_output(command, partial_raw, max_output_chars)
+            else:
+                partial, truncated = truncate_output(partial_raw, max_output_chars)
+                timeout_compacted = False
             if sess._closed or not sess.proc.isalive():
                 sess.clear_active()
                 return {
@@ -960,7 +973,7 @@ class ConPTYShellPool:
                     "hint": f"Shell session '{session}' exited or was closed during execution. Next call will automatically spawn a fresh session.",
                 }
             sess.active_polled_clean_offset = len(after_start_final)
-            return {
+            timeout_res: dict[str, Any] = {
                 "ok": False,
                 "session": session,
                 "timed_out": True,
@@ -976,6 +989,9 @@ class ConPTYShellPool:
                     f"or reset=True to restart."
                 ),
             }
+            if timeout_compacted:
+                timeout_res["compacted"] = True
+            return timeout_res
 
     def close_all(self) -> None:
         if self._reaper_task is not None and not self._reaper_task.done():

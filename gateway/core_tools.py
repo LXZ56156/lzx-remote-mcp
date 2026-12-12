@@ -1274,7 +1274,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         """Run a PowerShell command in a persistent stateful Windows ConPTY session.
         Working directory, env vars, local variables, and venv persist across calls with the same session name.
         Supports multi-line scripts, quotes, and here-strings cleanly.
-        Pass command='' to poll output/completion of a still-running command, raw_stdin=True to feed raw input
+        Pass command='' to poll output/completion of a still-running command (waits up to 5s per poll), raw_stdin=True to feed raw input
         to an interactive REPL/prompt (e.g. python -i, gdb, ssh, y/n), interrupt=True to send Ctrl+C
         without losing cwd/venv, close=True to terminate and free the session without respawning,
         reset=True to restart the session, or compact=False for verbatim raw output.
@@ -1951,7 +1951,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             }
 
         if mode == "files" and fd:
-            extra: list[str] = ["--ignore-case" if ignore_case else "--case-sensitive"]
+            extra: list[str] = ["--type", "f", "--ignore-case" if ignore_case else "--case-sensitive"]
             if include_hidden:
                 extra.append("--hidden")
             for skip_d in sorted(TREE_SKIP_DIRS):

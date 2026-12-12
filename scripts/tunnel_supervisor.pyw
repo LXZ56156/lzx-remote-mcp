@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Callable
@@ -46,18 +48,18 @@ TUNNEL_FORWARD_SPEC = "127.0.0.1:18080:127.0.0.1:8765"
 MUTEX_NAME = "Global\\LZX-RemoteMCP-Tunnel-Supervisor-Mutex"
 LOCAL_MUTEX_NAME = "Local\\LZX-RemoteMCP-Tunnel-Supervisor-Mutex"
 
-LOCAL_HEALTHZ_URL = os.environ.get("LZX_LOCAL_HEALTHZ_URL", "http://127.0.0.1:8765/healthz")
+LOCAL_HEALTHZ_URL = os.environ.get("LZX_LOCAL_HEALTHZ_URL", "http://127.0.0.1:8765/healthz?detail=1")
 PUBLIC_HEALTHZ_URL = os.environ.get("LZX_PUBLIC_HEALTHZ_URL", "https://38.175.199.237/healthz")
 WATCHDOG_INTERVAL_SEC = max(5.0, float(os.environ.get("LZX_TUNNEL_WATCHDOG_INTERVAL", "20")))
 WATCHDOG_GRACE_SEC = max(2.0, float(os.environ.get("LZX_TUNNEL_WATCHDOG_GRACE", "12")))
-WATCHDOG_PROBE_TIMEOUT_SEC = max(1.0, float(os.environ.get("LZX_TUNNEL_WATCHDOG_TIMEOUT", "5")))
-WATCHDOG_FAIL_THRESHOLD = max(1, int(os.environ.get("LZX_TUNNEL_WATCHDOG_FAILS", "2")))
+WATCHDOG_PROBE_TIMEOUT_SEC = max(1.0, float(os.environ.get("LZX_TUNNEL_WATCHDOG_TIMEOUT", "8")))
+WATCHDOG_FAIL_THRESHOLD = max(1, int(os.environ.get("LZX_TUNNEL_WATCHDOG_FAILS", "3")))
 
 ERROR_ALREADY_EXISTS = 183
 
 
-def _probe_http_ok(url: str, *, timeout: float = WATCHDOG_PROBE_TIMEOUT_SEC) -> bool:
-    """Direct (no-proxy) HTTP(S) health probe returning True only on HTTP 200."""
+def _probe_http_detail(url: str, *, timeout: float = WATCHDOG_PROBE_TIMEOUT_SEC) -> tuple[bool, int | None, str]:
+    """Direct (no-proxy) HTTP(S) health probe returning (ok, status_code, reason)."""
     try:
         handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
         if url.startswith("https://"):
@@ -65,9 +67,37 @@ def _probe_http_ok(url: str, *, timeout: float = WATCHDOG_PROBE_TIMEOUT_SEC) -> 
         opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(url, headers={"User-Agent": "lzx-tunnel-watchdog/1.0"})
         with opener.open(req, timeout=timeout) as resp:
-            return int(getattr(resp, "status", 0)) == 200
+            code = int(getattr(resp, "status", 0))
+            return (code == 200), code, f"HTTP {code}"
+    except urllib.error.HTTPError as exc:
+        return False, int(exc.code), f"HTTP {exc.code}"
+    except Exception as exc:
+        return False, None, f"{type(exc).__name__}: {exc}"
+
+
+def _probe_http_ok(url: str, *, timeout: float = WATCHDOG_PROBE_TIMEOUT_SEC) -> bool:
+    """Direct (no-proxy) HTTP(S) health probe returning True only on HTTP 200."""
+    ok, _, _ = _probe_http_detail(url, timeout=timeout)
+    return ok
+
+
+def _probe_local_activity(url: str = LOCAL_HEALTHZ_URL, *, timeout: float = 2.0) -> tuple[bool, int | None]:
+    """Query local gateway /healthz?detail=1 and return (healthy, tool_calls_total)."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(url, headers={"User-Agent": "lzx-tunnel-watchdog/1.0"})
+        with opener.open(req, timeout=timeout) as resp:
+            if int(getattr(resp, "status", 0)) != 200:
+                return False, None
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+                calls = data.get("tool_calls_total")
+                return True, int(calls) if isinstance(calls, int) else None
+            except Exception:
+                return True, None
     except Exception:
-        return False
+        return False, None
 
 
 def _run_tunnel_watchdog(
@@ -76,46 +106,91 @@ def _run_tunnel_watchdog(
     *,
     local_probe: Callable[[], bool] | None = None,
     public_probe: Callable[[], bool] | None = None,
+    local_activity_probe: Callable[[], tuple[bool, int | None]] | None = None,
+    public_detail_probe: Callable[[], tuple[bool, int | None, str]] | None = None,
     grace_sec: float = WATCHDOG_GRACE_SEC,
     interval_sec: float = WATCHDOG_INTERVAL_SEC,
     fail_threshold: int = WATCHDOG_FAIL_THRESHOLD,
 ) -> None:
-    """Detect half-open/stalled SSH tunnels where ssh.exe stays alive but 18080 stops forwarding."""
+    """Detect half-open/stalled SSH tunnels where ssh.exe stays alive but 18080 stops forwarding.
+    Avoids false kills during active MCP traffic or brief LZX->HK outbound network jitter."""
     if stop_event.wait(grace_sec):
         return
-    check_local = local_probe or (lambda: _probe_http_ok(LOCAL_HEALTHZ_URL, timeout=2.0))
-    check_public = public_probe or (lambda: _probe_http_ok(PUBLIC_HEALTHZ_URL, timeout=WATCHDOG_PROBE_TIMEOUT_SEC))
+    if local_activity_probe is not None:
+        check_local = local_activity_probe
+    elif local_probe is not None:
+        check_local = lambda: (bool(local_probe()), None)
+    else:
+        check_local = lambda: _probe_local_activity(LOCAL_HEALTHZ_URL, timeout=2.0)
+
+    if public_detail_probe is not None:
+        check_public = public_detail_probe
+    elif public_probe is not None:
+        check_public = lambda: (bool(public_probe()), None, "probe_false")
+    else:
+        check_public = lambda: _probe_http_detail(PUBLIC_HEALTHZ_URL, timeout=WATCHDOG_PROBE_TIMEOUT_SEC)
+
     consecutive_fails = 0
+    last_tool_calls: int | None = None
     while not stop_event.is_set() and proc.poll() is None:
-        if not check_local():
+        local_ok, cur_calls = check_local()
+        if not local_ok:
             # Local gateway itself is restarting/down; do not blame or kill the tunnel.
             consecutive_fails = 0
             if stop_event.wait(interval_sec):
                 return
             continue
-        if check_public():
+        if cur_calls is not None and last_tool_calls is not None and cur_calls > last_tool_calls:
+            # External traffic actively arrived at the local gateway; tunnel is provably alive.
+            last_tool_calls = cur_calls
             consecutive_fails = 0
             if stop_event.wait(interval_sec):
                 return
             continue
+        if cur_calls is not None:
+            last_tool_calls = cur_calls
+
+        pub_ok, status_code, reason = check_public()
+        if pub_ok:
+            consecutive_fails = 0
+            if stop_event.wait(interval_sec):
+                return
+            continue
+
+        # Re-check local activity after a failed public probe to avoid killing a busy live tunnel.
+        post_ok, post_calls = check_local()
+        if post_ok and post_calls is not None and last_tool_calls is not None and post_calls > last_tool_calls:
+            last_tool_calls = post_calls
+            consecutive_fails = 0
+            logger.info(
+                "Watchdog public probe failed (%s) but local gateway received active traffic; skipping tunnel kill.",
+                reason,
+            )
+            if stop_event.wait(interval_sec):
+                return
+            continue
+
         consecutive_fails += 1
+        effective_threshold = min(2, fail_threshold) if status_code in (502, 503, 504) else fail_threshold
         logger.warning(
-            "Watchdog public /healthz probe failed (%d/%d) while local gateway is healthy.",
+            "Watchdog public /healthz probe failed (%d/%d, %s) while local gateway is healthy.",
             consecutive_fails,
-            fail_threshold,
+            effective_threshold,
+            reason,
         )
-        if consecutive_fails >= fail_threshold:
+        if consecutive_fails >= effective_threshold:
             logger.warning(
-                "Active watchdog detected stalled tunnel (PID %s); killing ssh.exe to force reconnect.",
+                "Active watchdog detected stalled tunnel (PID %s, %s); killing ssh.exe to force reconnect.",
                 getattr(proc, "pid", "?"),
+                reason,
             )
             try:
                 proc.kill()
             except Exception as exc:
                 logger.warning("Watchdog failed to kill ssh.exe: %s", exc)
             return
-        # Fast confirmation re-probe before killing
-        if stop_event.wait(min(5.0, interval_sec)):
+        # Re-probe before killing
+        if stop_event.wait(min(8.0, interval_sec)):
             return
 
 
