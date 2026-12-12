@@ -2,14 +2,14 @@
 
 最后更新：2026-12-12
 
-## 当前生产状态总览（V12 稳定封版 / v1.0 Freeze）
+## 当前生产状态总览（V13 稳定封版 / v1.0 Freeze）
 
 | 维度 | 当前状态 |
 | :--- | :--- |
 | **公网入口 / 证书** | `https://lzx-mcp-hk.duckdns.org/mcp`（Let's Encrypt ECDSA P-256，有效期至 2027-03-12） |
 | **工具预算 / 子系统** | 精确 **8** 顶层工具（5 直通 + 3 声明式路由），收纳 **53** 子工具：`codex-browser`(16) + `codex-cua`(14) + 懒加载 `Serena`(23) |
 | **守护与自愈** | 无窗口 `pythonw.exe` 计划任务 + Win32 `KILL_ON_JOB_CLOSE` Job Object + 隧道活跃流量守卫看门狗（HTTP 502/503/504 快杀 + 出网抖动防误杀） |
-| **回归验收基线** | 本地单元测试 **44/44 PASS** ｜ 公网 E2E **24/24 PASS** ｜ `scripts/status.ps1` 全绿 |
+| **回归验收基线** | 本地单元测试 **45/45 PASS** ｜ 公网 E2E **25/25 PASS** ｜ `scripts/status.ps1` 全绿 |
 | **维护模式** | **稳定封版（v1.0 Freeze）**——停止主动找茬式重构，转为真实使用痛点驱动维护 |
 | **历史路线图归档** | V3–V8 审计与优化路线图已统一归档至 `docs/archive/` |
 
@@ -191,6 +191,9 @@
     - `gateway/shell_pool.py`：[P1] `PASSED_NOISE_RE` 兼容 `unittest -v` 同行拼接的 `test_xxx (...) ... Executing <Task ...>`；`timed_out` 与 `running=True` 轮询分支同步接入 `compact_command_output`。
     - `gateway/core_tools.py`：[P2] `search_files(mode="files")` `fd` 分支补齐 `--type f` 与 Python 回退保持纯文件一致；`shell_run` 文档补注 `command=''` 单次轮询上限 5s。
     - `tests/test_v8_unit.py`：新增 `test_v12_watchdog_traffic_guard_compact_inline_and_fd_files_only` 回归覆盖（**44/44 PASS**，公网 E2E **24/24 PASS**，`status.ps1` 全绿）。正式进入 **v1.0 Freeze** 稳定维护期。
+  - **V13 多对话并发痛点定向加固（`default` 会话自动隔离，45/45 单测 + 25/25 E2E + 重启复验 PASS）**：
+    - `gateway/core_tools.py`：新增 `_resolve_shell_session_key`，当 `shell_run` 使用默认 `session="default"` 且请求携带协商的 HTTP `mcp-session-id`（Stateful Streamable HTTP，如 Gemini 网页端多对话并发）时，自动映射至独立内部池键 `default__<sid[:12]>`，对外响应的 `session` 字段与 `hint`/`error` 提示仍透明还原为 `"default"`；无头/无状态客户端（如 MCP `2026-07-28` 无 `mcp-session-id` 请求）安全回退共享 `"default"` 防止逐次派生泄漏进程；显式自定义 `session` 名仍支持跨对话共享。
+    - `tests/test_v8_unit.py` & `scripts/e2e_verify.py`：新增 `test_v13_default_shell_session_auto_isolation` 单测与公网 `5g` 双有状态会话并发 `default` 隔离验收（实测双对话独立 PID `3564!=33940`、真并行 `3.82s`、`cwd`/环境变量完全隔离且 `close=True` 零泄漏回收；**45/45 PASS**，公网 E2E **25/25 PASS**，`status.ps1` 全绿）。
 - [ ] **待执行：`zgo-hk` 到期边缘节点迁移至 `vps-do`（2026-12-12 预检定稿，详见 `docs/MIGRATION_VPS_DO_PLAN.md`）**
   - 已完成 `v6vps`（原 HKCloudX `#1291840`）与 `vps-do`（`24.199.121.61`）只读实测：`v6vps` 仅纯 IPv6 入口且共享 IPv4 NAT 端口丢包严重（上传 0.10–0.34 MB/s、建连 4.8–26.3 s），不适合作为主力；`vps-do` 独享 IPv4、TCP 443 空闲且已有 Nginx/ACME、到 Gemini 145 ms / API 60.6 ms，确定为首选替代节点。
   - 已梳理 3 项迁移要点（Clash 为 `24.199.121.61/32` 避开 `DO-SFO3-HY2` 自环、按现网规范建独立 `lzx-mcp-tunnel` SSH 用户放行 `-R`/`-L`、图床改走 SSH `-L 127.0.0.1:18081` 正向转发）与完整灰度/回滚步骤，待 `zgo-hk` 到期前择机执行。

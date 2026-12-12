@@ -1156,6 +1156,100 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
                 asyncio.run(pipe.aclose())
                 pool.close_all()
 
+    def test_v13_default_shell_session_auto_isolation(self) -> None:
+        from fastmcp import FastMCP
+        from gateway.core_tools import _resolve_shell_session_key, register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.shell_pool import ConPTYShellPool
+
+        class _FakeReq:
+            def __init__(self, headers: dict[str, str]) -> None:
+                self.headers = headers
+
+        class _FakeReqCtx:
+            def __init__(self, headers: dict[str, str]) -> None:
+                self.request = _FakeReq(headers)
+                self.session = None
+
+        class _FakeCtx:
+            def __init__(self, sid: str | None) -> None:
+                hdrs = {"mcp-session-id": sid} if sid is not None else {}
+                self.request_context = _FakeReqCtx(hdrs)
+                # Simulate FastMCP's per-request uuid4 fallback when header is absent
+                self.session_id = sid or "ephemeral-uuid4-should-not-be-used"
+
+            async def report_progress(self, *args, **kwargs) -> None:
+                return None
+
+        class _BrokenCtx:
+            @property
+            def request_context(self):
+                raise RuntimeError("outside request context")
+
+        ctx_a = _FakeCtx("aaaa1111bbbb2222cccc")
+        ctx_b = _FakeCtx("dddd3333eeee4444ffff")
+        ctx_stateless = _FakeCtx(None)
+
+        # 1. Pure key resolution semantics
+        self.assertEqual(_resolve_shell_session_key("default", None), "default")
+        self.assertEqual(_resolve_shell_session_key("default", _BrokenCtx()), "default")
+        # Stateless / headerless clients MUST fall back to 'default' (never leak per-request uuid4 sessions)
+        self.assertEqual(_resolve_shell_session_key("default", ctx_stateless), "default")
+        self.assertEqual(_resolve_shell_session_key("default", ctx_a), "default__aaaa1111bbbb")
+        self.assertEqual(_resolve_shell_session_key("default", ctx_b), "default__dddd3333eeee")
+        # Explicit non-default session names remain shared across conversations
+        self.assertEqual(_resolve_shell_session_key("shared_dev", ctx_a), "shared_dev")
+        self.assertEqual(_resolve_shell_session_key("shared_dev", ctx_b), "shared_dev")
+
+        # 2. Live ConPTY isolation: two conversations both using session='default' get distinct PIDs,
+        # isolated env/cwd, transparent response session='default', clean hint/error rewriting, and isolated close=True.
+        mcp = FastMCP("ut-v13-default-iso")
+        pool = ConPTYShellPool()
+        pipe = ImagePipeline(public_base_url="https://example.test", upload_token="tok")
+
+        async def _run_iso_flow() -> None:
+            register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+            shell_tool = await mcp.get_tool("shell_run")
+            fn = shell_tool.fn
+
+            r_a1 = await fn(command="$env:LZX_ISO='VAL_A'; Write-Output $PID", session="default", ctx=ctx_a)
+            r_b1 = await fn(command="$env:LZX_ISO='VAL_B'; Write-Output $PID", session="default", ctx=ctx_b)
+            self.assertTrue(r_a1["ok"] and r_b1["ok"])
+            self.assertEqual(r_a1["session"], "default")
+            self.assertEqual(r_b1["session"], "default")
+            self.assertNotEqual(r_a1["output"].strip(), r_b1["output"].strip())
+
+            # Pool tracks both isolated sessions separately
+            names = set(pool.status()["session_names"])
+            self.assertIn("default__aaaa1111bbbb", names)
+            self.assertIn("default__dddd3333eeee", names)
+
+            # Each conversation preserves its own env var without cross-talk
+            r_a2 = await fn(command="Write-Output $env:LZX_ISO", session="default", ctx=ctx_a)
+            r_b2 = await fn(command="Write-Output $env:LZX_ISO", session="default", ctx=ctx_b)
+            self.assertEqual(r_a2["output"].strip(), "VAL_A")
+            self.assertEqual(r_b2["output"].strip(), "VAL_B")
+
+            # Timeout hint rewrites internal key back to 'default'
+            r_to = await fn(command="Start-Sleep -Seconds 3; Write-Output done", session="default", timeout_sec=1.0, ctx=ctx_a)
+            self.assertTrue(r_to.get("timed_out"))
+            self.assertEqual(r_to["session"], "default")
+            self.assertIn("session='default'", r_to.get("hint", ""))
+            self.assertNotIn("default__aaaa1111bbbb", r_to.get("hint", ""))
+
+            # Closing ctx_a's default session does NOT affect ctx_b's default session
+            r_cls_a = await fn(command="", session="default", close=True, ctx=ctx_a)
+            self.assertTrue(r_cls_a["ok"] and r_cls_a["closed"] and r_cls_a["session"] == "default")
+            r_b3 = await fn(command="Write-Output $env:LZX_ISO", session="default", ctx=ctx_b)
+            self.assertTrue(r_b3["ok"] and r_b3["output"].strip() == "VAL_B")
+            await fn(command="", session="default", close=True, ctx=ctx_b)
+
+        try:
+            asyncio.run(_run_iso_flow())
+        finally:
+            asyncio.run(pipe.aclose())
+            pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -757,6 +757,112 @@ async def main() -> None:
         assert r_bad_img.is_error, f"V9 corrupt/non-image guard failed: {r_bad_img}"
         print("[PASS] 5f. V9 regression: bad cwd, invalid sleep_ms & corrupt image OK")
 
+        # V13 regression: concurrent 'default' shell_run auto-isolation across two stateful Streamable-HTTP sessions
+        async def _stateful_init(hc_s: httpx.AsyncClient) -> str:
+            r_init = await hc_s.post(
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "e2e-v13-iso", "version": "1.0"},
+                    },
+                },
+            )
+            assert r_init.status_code == 200, f"V13 stateful init failed: {r_init.status_code} {r_init.text}"
+            sid = r_init.headers.get("mcp-session-id")
+            assert sid, "V13 stateful init did not return mcp-session-id"
+            await hc_s.post(
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    "mcp-session-id": sid,
+                },
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+            return sid
+
+        async def _stateful_call(hc_s: httpx.AsyncClient, sid: str, req_id: int, arguments: dict) -> dict:
+            r_c = await hc_s.post(
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    "mcp-session-id": sid,
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": "shell_run", "arguments": arguments},
+                },
+            )
+            assert r_c.status_code == 200, f"V13 stateful call failed: {r_c.status_code} {r_c.text}"
+            raw_txt = r_c.text
+            if r_c.headers.get("content-type", "").startswith("text/event-stream"):
+                data_lines = [ln[5:].strip() for ln in raw_txt.splitlines() if ln.startswith("data:") and ln[5:].strip()]
+                msg = json.loads(data_lines[-1])
+            else:
+                msg = r_c.json()
+            return json.loads(msg["result"]["content"][0]["text"])
+
+        async with httpx.AsyncClient(base_url=BASE_URL, timeout=30.0) as hc_iso:
+            sid_a, sid_b = await asyncio.gather(_stateful_init(hc_iso), _stateful_init(hc_iso))
+            assert sid_a != sid_b
+            t_iso = time.perf_counter()
+            d_iso_a, d_iso_b = await asyncio.gather(
+                _stateful_call(
+                    hc_iso,
+                    sid_a,
+                    2,
+                    {
+                        "command": "$env:LZX_ISO_E2E='FROM_A'; Start-Sleep -Milliseconds 1500; Write-Output ($PID.ToString() + '|' + (Get-Location).Path + '|' + $env:LZX_ISO_E2E)",
+                        "cwd": r"D:\projects\lzx-remote-mcp",
+                    },
+                ),
+                _stateful_call(
+                    hc_iso,
+                    sid_b,
+                    2,
+                    {
+                        "command": "$env:LZX_ISO_E2E='FROM_B'; Start-Sleep -Milliseconds 1500; Write-Output ($PID.ToString() + '|' + (Get-Location).Path + '|' + $env:LZX_ISO_E2E)",
+                        "cwd": r"D:\projects\lzx-remote-mcp\gateway",
+                    },
+                ),
+            )
+            dt_iso = time.perf_counter() - t_iso
+            assert d_iso_a["ok"] and d_iso_b["ok"], f"V13 default isolation failed: A={d_iso_a}, B={d_iso_b}"
+            assert d_iso_a["session"] == "default" and d_iso_b["session"] == "default"
+            pid_a, cwd_a, val_a = d_iso_a["output"].strip().split("|")
+            pid_b, cwd_b, val_b = d_iso_b["output"].strip().split("|")
+            assert pid_a != pid_b, f"V13 default sessions shared same PID: {pid_a}"
+            assert val_a == "FROM_A" and val_b == "FROM_B", f"V13 env cross-talk: {val_a} vs {val_b}"
+            assert cwd_a.lower().endswith("lzx-remote-mcp") and cwd_b.lower().endswith("gateway")
+            # Second round without cwd to confirm independent state persistence per conversation
+            d_chk_a, d_chk_b = await asyncio.gather(
+                _stateful_call(hc_iso, sid_a, 3, {"command": "Write-Output ((Get-Location).Path + '|' + $env:LZX_ISO_E2E)"}),
+                _stateful_call(hc_iso, sid_b, 3, {"command": "Write-Output ((Get-Location).Path + '|' + $env:LZX_ISO_E2E)"}),
+            )
+            assert d_chk_a["output"].strip().endswith("lzx-remote-mcp|FROM_A"), f"V13 A state lost: {d_chk_a}"
+            assert d_chk_b["output"].strip().endswith("gateway|FROM_B"), f"V13 B state lost: {d_chk_b}"
+            # Clean up both isolated default sessions
+            await asyncio.gather(
+                _stateful_call(hc_iso, sid_a, 4, {"command": "", "close": True}),
+                _stateful_call(hc_iso, sid_b, 4, {"command": "", "close": True}),
+            )
+            print(f"[PASS] 5g. V13 concurrent default session auto-isolation: PIDs {pid_a}!={pid_b}, parallel {dt_iso:.2f}s, cwd/env isolated & closed OK")
+
     # P3-1 / V5 P3-3 / V6 P1-2 / V7 P2-3 / V8: Verify enhanced /healthz & /healthz?detail=1 fields
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as hc:
         rh = await hc.get("/healthz")

@@ -9,7 +9,7 @@
 - **图片提速 30–200 倍 + 剪贴板/桌面对话直达**：全局 `ImageOptimizationMiddleware`（自动合并多 `TextContent` 块置于 `ImageContent` 之后，防止含截图管线或桌面无障碍树的前置文本在 Gemini 端丢失）与 `read_image_fast` 支持本地图片、`clipboard`（`Win+Shift+S` 剪贴板）与 `screen`（直出 WebP 跳过 PNG 中转，支持 `crop=[x,y,w,h]` 越界校验与 `all_screens`），编码低至 **60–70 ms**，直连 `38.175.199.237` 上传并返回 10 分钟 TTL `https://lzx-mcp-hk.duckdns.org/i/<id>.webp` 临时短链（`systemd timer` 每 5 分钟自动清理）。
 - **上下文极简 + 本地 Agent 级 V11 体验（精确暴露 8 个工具，节省 93%+ Token 且 100% 兼容 Gemini 安全策略）**：
   - **5 个高频直通工具**：
-    - `shell_run`：持久 ConPTY（移除 `PSReadLine` + UTF-8 Base64 点源单行执行，多行/引号/here-string/局部变量零回显零丢行）+ 默认 `15s` 同步等待（对齐 Gemini 客户端 20s 硬超时，超 15s 自动返回轮询句柄）+ `$LASTEXITCODE=$null` 安全兼容 + PowerShell `[Diagnostics.Stopwatch]` 精确计时 + 双缓冲增量 ANSI 清洗（含 `[78=>]` 序列，O(chunk) 与 2 MB 滚动轮询偏移完全对齐，轮询期间进程退出同步清理并返回 `exited: true`）+ `raw_stdin=True` 交互式 REPL（双分支回显剥离 + 空闲会话无前台命令拒绝防误写）+ 无锁零假超时 `interrupt=True` Ctrl+C 与 `close=True` 句柄零泄漏释放会话 + 活跃命令 `busy=True` 防串扰 + `Set-Location` 严格校验 + MCP `report_progress` 长命令心跳 + 可选凭据脱敏（`redact_secrets=False` 默认直出无拦截）+ RTK 风格 `compact=True` 输出降噪（覆盖 `pytest`/`unittest`/`Executing <Task>`/包安装/`git diff`/Lint）+ 30 分钟闲置 GC；
+    - `shell_run`：持久 ConPTY（移除 `PSReadLine` + UTF-8 Base64 点源单行执行，多行/引号/here-string/局部变量零回显零丢行）+ **默认 `default` 会话按 MCP `session_id` 自动隔离**（多对话并发零串扰零排队，显式自定义 `session` 名仍支持跨对话共享）+ 默认 `15s` 同步等待（对齐 Gemini 客户端 20s 硬超时，超 15s 自动返回轮询句柄）+ `$LASTEXITCODE=$null` 安全兼容 + PowerShell `[Diagnostics.Stopwatch]` 精确计时 + 双缓冲增量 ANSI 清洗（含 `[78=>]` 序列，O(chunk) 与 2 MB 滚动轮询偏移完全对齐，轮询期间进程退出同步清理并返回 `exited: true`）+ `raw_stdin=True` 交互式 REPL（双分支回显剥离 + 空闲会话无前台命令拒绝防误写）+ 无锁零假超时 `interrupt=True` Ctrl+C 与 `close=True` 句柄零泄漏释放会话 + 活跃命令 `busy=True` 防串扰 + `Set-Location` 严格校验 + MCP `report_progress` 长命令心跳 + 可选凭据脱敏（`redact_secrets=False` 默认直出无拦截）+ RTK 风格 `compact=True` 输出降噪（覆盖 `pytest`/`unittest`/`Executing <Task>`/包安装/`git diff`/Lint）+ 30 分钟闲置 GC；
     - `read_file`：行号分页 + >1 MB 流式切片防 OOM（兼容 UTF-8 / UTF-16 BOM）+ UTF-16 LE/BE BOM 无损支持 + `start_line < 0` 反向 tail + `outline=True` `<5 ms` AST/正则/Markdown 代码大纲 + `paths=[...]` `asyncio.gather` 真并发批量读（单文件异常隔离 + 注水法预算再分配）+ 8 KB 二进制嗅探拦截 + 高效无拦截直读（可选 `redact_secrets=True` 按需脱敏）+ 递归目录树（附带 `git status`/提交/文档索引）+ 分页 `.pdf`/`.docx`/`.xlsx`（支持 `#Sheet!A1:D50` 锚点区间）抽取；
     - `write_or_edit_file`：原子 `os.replace` 写入（含 Windows `PermissionError` 指数退避重试）+ `mode="mkdir"` / `mode="move"`（`destination` 参数，自动捕获实际落盘路径同步迁移 CAS/Undo 键，支持移入已存在目录）+ 原生 `.xlsx` / `.xlsx#Sheet!A1:C5` 单元格区间写入 + LF/CRLF 与 UTF-8/UTF-16 BOM 原样保留（含 CRLF-safe `append`）+ 精确/缩进自适应空白容错匹配瀑布 + 原子批改 `edits` + CAS 并发告警/`strict_cas=True` 硬拦截 + 20 步 `mode="undo"` 一键回滚（含新建文件删除回滚）+ 3 行 unified diff 与零落盘 `.py`/`.json`/`.toml`/`.yaml`/`.js`/`.ps1`（UTF-8）AST 语法校验；
     - `search_files`：`rg`/`fd`/Python 三引擎统一支持 `ignore_case`、`context_lines=0..10`、动态 `--max-count`、`glob`、`include_hidden=True` 与 `literal=True`；
@@ -52,7 +52,7 @@ D:\projects\lzx-remote-mcp\
 │   └── server.py                    # 主入口、53 子工具缓存、steps 变量管线、8 工具全量活跃度与 /healthz RSS/调用遥测
 ├── tests/
 │   ├── test_v7_unit.py              # V7 核心逻辑本地单元测试套件（8/8 PASS）
-│   ├── test_v8_unit.py              # V8–V12 核心逻辑、稳定性与真机审计回归测试套件（21/21 PASS）
+│   ├── test_v8_unit.py              # V8–V13 核心逻辑、稳定性、并发会话隔离与真机审计回归测试套件（22/22 PASS）
 │   └── test_v9_deep_sim.py          # V9–V10 安全/并发/边界与真机审计回归测试套件（15/15 PASS）
 ├── scripts/                         # 运维、自启与端到端验收脚本
 │   ├── install-autostart.ps1        # 注册无窗口 pythonw 计划任务（开机/登录自启）
@@ -68,5 +68,5 @@ D:\projects\lzx-remote-mcp\
 - **查看运行状态与证书有效期**：双击 `scripts\status.cmd` 或终端运行 `.\scripts\status.ps1`。
 - **复制 OAuth 授权口令（不回显）**：运行 `.\scripts\status.cmd -CopyPasscode`（或 `.\scripts\status.ps1 -CopyPasscode`）。
 - **Gemini 网页端接入**：打开 `https://gemini.google.com` → **Settings → Connected Apps → Custom apps**，填入 `https://lzx-mcp-hk.duckdns.org/mcp`，在授权确认页粘贴口令批准即可。
-- **公网全链路自检**：运行 `.\gateway\.venv\Scripts\python.exe .\scripts\e2e_verify.py`（24/24 项）。
-- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（44/44 项，0 警告，零污染 `logs/gateway.log`）。
+- **公网全链路自检**：运行 `.\gateway\.venv\Scripts\python.exe .\scripts\e2e_verify.py`（25/25 项）。
+- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（45/45 项，0 警告，零污染 `logs/gateway.log`）。

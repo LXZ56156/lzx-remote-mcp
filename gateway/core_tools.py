@@ -1255,6 +1255,40 @@ LOCAL_EXEC_ANNOTATIONS = ToolAnnotations(
 )
 
 
+def _resolve_shell_session_key(session: str, ctx: Context | None) -> str:
+    """Isolate the default ConPTY session per negotiated HTTP mcp-session-id so
+    concurrent stateful conversations (e.g. Gemini Web) never contend on or
+    pollute a shared 'default' shell. Stateless / headerless clients fall back
+    to 'default' rather than spawning a fresh ConPTY per request; explicit
+    non-'default' session names remain shared across conversations."""
+    if session != "default" or ctx is None:
+        return session
+    sid: str | None = None
+    try:
+        request_ctx = getattr(ctx, "request_context", None)
+        if request_ctx is not None:
+            req = getattr(request_ctx, "request", None)
+            headers = getattr(req, "headers", None) if req is not None else None
+            if headers is not None:
+                raw_hdr = headers.get("mcp-session-id")
+                if isinstance(raw_hdr, str) and raw_hdr.strip():
+                    sid = raw_hdr.strip()
+            if not sid:
+                sess_obj = getattr(request_ctx, "session", None)
+                conn = getattr(sess_obj, "_connection", None) if sess_obj is not None else None
+                conn_sid = getattr(conn, "session_id", None) if conn is not None else None
+                if isinstance(conn_sid, str) and conn_sid.strip():
+                    sid = conn_sid.strip()
+    except Exception:
+        sid = None
+    if not sid:
+        return session
+    safe_sid = re.sub(r"[^A-Za-z0-9_-]", "", sid)[:12]
+    if not safe_sid:
+        return session
+    return f"default__{safe_sid}"
+
+
 def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipeline: ImagePipeline) -> None:
     @mcp.tool(annotations=LOCAL_EXEC_ANNOTATIONS)
     async def shell_run(
@@ -1273,22 +1307,26 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
     ) -> dict[str, Any]:
         """Run a PowerShell command in a persistent stateful Windows ConPTY session.
         Working directory, env vars, local variables, and venv persist across calls with the same session name.
+        The 'default' session is automatically isolated per conversation; pass a custom session name to share across conversations.
         Supports multi-line scripts, quotes, and here-strings cleanly.
         Pass command='' to poll output/completion of a still-running command (waits up to 5s per poll), raw_stdin=True to feed raw input
         to an interactive REPL/prompt (e.g. python -i, gdb, ssh, y/n), interrupt=True to send Ctrl+C
         without losing cwd/venv, close=True to terminate and free the session without respawning,
         reset=True to restart the session, or compact=False for verbatim raw output.
         Pass redact_secrets=True to redact high-confidence secrets/tokens in output (default False)."""
+        pool_session = _resolve_shell_session_key(session, ctx)
+
         async def _on_progress(progress: float, total: float, message: str) -> None:
             if ctx is not None:
                 try:
-                    await ctx.report_progress(progress=progress, total=total, message=message)
+                    display_msg = message.replace(pool_session, session) if pool_session != session else message
+                    await ctx.report_progress(progress=progress, total=total, message=display_msg)
                 except Exception:
                     pass
 
         res = await shell_pool.run(
             command=command,
-            session=session,
+            session=pool_session,
             cwd=cwd,
             timeout_sec=timeout_sec,
             reset=reset,
@@ -1299,6 +1337,12 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             compact=compact,
             on_progress=_on_progress if ctx is not None else None,
         )
+        if pool_session != session:
+            res["session"] = session
+            for field_name in ("hint", "error"):
+                val = res.get(field_name)
+                if isinstance(val, str) and pool_session in val:
+                    res[field_name] = val.replace(pool_session, session)
         if redact_secrets and isinstance(res.get("output"), str) and res["output"]:
             redacted, n_red = redact_secrets_text(res["output"])
             if n_red > 0:
