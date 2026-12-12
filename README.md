@@ -32,6 +32,7 @@ D:\projects\lzx-remote-mcp\
 │   ├── OPTIMIZATION_ROADMAP_V3.md   # V3 深度体检、开源调研取长补短与优化路线图
 │   ├── OPTIMIZATION_ROADMAP_V4.md   # V3 真机审计 Bug 清单、DC 对比与 V4 极致优化路线图
 │   ├── OPTIMIZATION_ROADMAP_V5.md   # V4 深度审计、DC 全面对比与 V5 终极优化路线图（已闭环）
+│   ├── OPTIMIZATION_ROADMAP_V6.md   # V5 真机深度审计、DC 最新并测对比与 V6 极致优化路线图（待实施）
 │   └── PROGRESS.md                  # 阶段进度与全量验收记录
 ├── configs/
 │   ├── zgo-hk/

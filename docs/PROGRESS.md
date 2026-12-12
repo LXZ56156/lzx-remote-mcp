@@ -73,3 +73,6 @@
     3. 补齐 `codex_finalize` 白名单，闭合接管用户标签后的释放路径。
     4. 为 `call_subtool(steps=...)` 新增 `$prev.num` / `$prev.int` 提取语法，单 RTT 3 步浏览器管线（`create_tab` → `evaluate` → `close_tab`）实测 **316 ms**。
   - **全量回归**：公网 `https://lzx-mcp-hk.duckdns.org` 全量 `scripts/e2e_verify.py` 20 项 100% 通过，30 项深度压测全部达标。
+- [ ] **M8：V6 深度审计修复与延迟/并发极致优化（规划已定版，详见 `docs/OPTIMIZATION_ROADMAP_V6.md`）**
+  - **已同步**：完成 V5 全链路真机压测与 Desktop Commander v0.3.5 并测对比，归档 `docs/OPTIMIZATION_ROADMAP_V6.md` 并同步更新 `local-agent-workflow` 技能。
+  - **待落地**：P0-1（`_reindent_replacement` 缩进修复）→ P1-1（`PYTHON_BASIC_REPL=1` + `\r` 覆写清洗）→ P1-2（`browser_proxy` 持久 `Client` + `codex-cua` 条件保活）→ P1-3（`httpx` `keepalive_expiry=180.0`）→ P1-4（Streamable HTTP 会话治理）→ P2-1（`shell_pool` 安全/锁/增量轮询）→ P2-2（SQLite WAL + Token 缓存）。

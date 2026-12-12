@@ -12,7 +12,8 @@
   - `docs/PROGRESS.md`：当前阶段进度、已完成项与下一步待办。
   - `docs/OPTIMIZATION_ROADMAP_V3.md`：V3 深度体检 Bug 清单、开源方案调研取长补短与优化路线图（已归档落地）。
   - `docs/OPTIMIZATION_ROADMAP_V4.md`：V3 真机全量审计暴露的 P0/P1 缺陷、与 Desktop Commander v0.3.5 实测对比及 V4 媲美本地 Agent 极致优化路线图（已归档落地）。
-  - `docs/OPTIMIZATION_ROADMAP_V5.md`：V4 真机深度审计与源码逐行体检暴露的 P0–P3 缺陷、与 Desktop Commander v0.3.5 全面对比及 V5 终极优化方案。
+  - `docs/OPTIMIZATION_ROADMAP_V5.md`：V4 真机深度审计与源码逐行体检暴露的 P0–P3 缺陷、与 Desktop Commander v0.3.5 全面对比及 V5 终极优化方案（已归档落地）。
+  - `docs/OPTIMIZATION_ROADMAP_V6.md`：V5 真机深度审计与源码体检暴露的 P0–P2 缺陷、与 Desktop Commander v0.3.5 最新并测对比及 V6 极致优化路线图（待实施）。
   - `configs/`：服务端与客户端配置模板（不含明文密钥）。
 
 ## 2. 不可违背的架构红线（Hard Constraints）
