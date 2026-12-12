@@ -58,3 +58,6 @@
   - **P3 运维加固与公网 24 项深度模拟验收**：
     - `scripts/status.ps1` 增加根实例唯一性、孤儿 `ssh.exe` 识别与近 5 分钟 `tunnel.log` 端口转发健康检测。
     - 初始化本地 Git 仓库（严格忽略 `.secrets/`、`logs/`、`.venv/`）；扩充 `scripts/e2e_verify.py` 17 项全过；另通过公网入口 `https://lzx-mcp-hk.duckdns.org/mcp` 完成 24 项网页端深度模拟压测（并发 5 路读 636 ms、中文/Here-String、双轮询、并发会话零阻塞 673 ms、CUA 2 步变量管线 104.9 ms、Serena 2 步 LSP 管线），**0 缺陷通过**。
+- [ ] **M7（规划已落盘）：V4 真机深度审计与 V5 终极优化路线图（2026-12-12，详见 `docs/OPTIMIZATION_ROADMAP_V5.md`）**
+  - 完成 V4（`1aea9b4`）全链路实测、网关源码逐行审计与 Desktop Commander v0.3.5 同机对比，已同步更新云端 `local-agent-workflow` 技能至 V4 全能力基线。
+  - 待落地重点：P0 补齐 `codex_user_tabs` 激活 `browser_codex_claim_tab`；P1 统一 Win32 Job Object 托管网关子进程、修复 `shell_run` 轮询 `elapsed_ms` 并新增 `close=True`、修复 `append` CRLF/原子写及彻底异步化剩余同步 I/O；P2 升级 `search_files`（`ignore_case`/`context_lines`/动态 `--max-count`）、`.secrets` 过滤与 `.docx`/`.xlsx#Sheet!Range` 闭环；P3 补齐 `raw_stdin` 交互式 REPL、`.c/.h/.cpp/.md` 大纲、RTK 降噪扩展与 `codex-cua` 静默预热。
