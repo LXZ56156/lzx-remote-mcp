@@ -2,14 +2,15 @@
 
 最后更新：2026-12-12
 
-## 当前生产状态总览（V11）
+## 当前生产状态总览（V12 稳定封版 / v1.0 Freeze）
 
 | 维度 | 当前状态 |
 | :--- | :--- |
 | **公网入口 / 证书** | `https://lzx-mcp-hk.duckdns.org/mcp`（Let's Encrypt ECDSA P-256，有效期至 2027-03-12） |
 | **工具预算 / 子系统** | 精确 **8** 顶层工具（5 直通 + 3 声明式路由），收纳 **53** 子工具：`codex-browser`(16) + `codex-cua`(14) + 懒加载 `Serena`(23) |
-| **守护与自愈** | 无窗口 `pythonw.exe` 计划任务 + Win32 `KILL_ON_JOB_CLOSE` Job Object + 隧道每 20s 主动看门狗（实战 2s 自愈已验证） |
-| **回归验收基线** | 本地单元测试 **43/43 PASS** ｜ 公网 E2E **24/24 PASS** ｜ `scripts/status.ps1` 全绿 |
+| **守护与自愈** | 无窗口 `pythonw.exe` 计划任务 + Win32 `KILL_ON_JOB_CLOSE` Job Object + 隧道活跃流量守卫看门狗（HTTP 502/503/504 快杀 + 出网抖动防误杀） |
+| **回归验收基线** | 本地单元测试 **44/44 PASS** ｜ 公网 E2E **24/24 PASS** ｜ `scripts/status.ps1` 全绿 |
+| **维护模式** | **稳定封版（v1.0 Freeze）**——停止主动找茬式重构，转为真实使用痛点驱动维护 |
 | **历史路线图归档** | V3–V8 审计与优化路线图已统一归档至 `docs/archive/` |
 
 ## 里程碑总览
@@ -185,3 +186,8 @@
     - `gateway/core_tools.py` & `gateway/shell_pool.py`：`shell_run` / `ConPTYShellPool.run` 默认 `timeout_sec` 由 `35.0s` 下调至 `15.0s`，避免撞上 Gemini MCP 客户端 20s 硬超时而无法返回优雅轮询句柄；`PASSED_NOISE_RE` 新增折叠 `unittest` `... ok` 行与 `Executing <Task ... took ... seconds` 调试噪音。
     - `gateway/server.py`：`_touch_gateway_activity` 在网关闲置恢复且 CUA 距上次活跃 >8 分钟时异步触发非阻塞 `_rewarm_cua_background` 预热并在 `lifespan` 退出时清理，消除长时间闲置后首次桌面调用 9.7s 冷启。
     - `tests/test_v8_unit.py`：新增 `test_v11_tunnel_watchdog_default_timeout_and_unittest_compact` 全量回归覆盖上述改动（**43/43 PASS**，公网 E2E **24/24 PASS**，`status.ps1` 全项绿灯）。
+  - **V12 实机全量深测与封版加固（commit `b983bcf`，44/44 单测 + 24/24 E2E + 重启复验 PASS，进入 v1.0 Freeze）**：
+    - `scripts/tunnel_supervisor.pyw`：[P0] 主动看门狗接入本地 `/healthz?detail=1` `tool_calls_total` 活跃流量守卫（有外部流量进入时绝不误杀健康 `ssh.exe`），区分 Caddy `HTTP 502/503/504`（快杀阈值 2）与出网超时/TLS 抖动（默认超时提升至 8s、阈值 3，日志记录具体异常原因）。
+    - `gateway/shell_pool.py`：[P1] `PASSED_NOISE_RE` 兼容 `unittest -v` 同行拼接的 `test_xxx (...) ... Executing <Task ...>`；`timed_out` 与 `running=True` 轮询分支同步接入 `compact_command_output`。
+    - `gateway/core_tools.py`：[P2] `search_files(mode="files")` `fd` 分支补齐 `--type f` 与 Python 回退保持纯文件一致；`shell_run` 文档补注 `command=''` 单次轮询上限 5s。
+    - `tests/test_v8_unit.py`：新增 `test_v12_watchdog_traffic_guard_compact_inline_and_fd_files_only` 回归覆盖（**44/44 PASS**，公网 E2E **24/24 PASS**，`status.ps1` 全绿）。正式进入 **v1.0 Freeze** 稳定维护期。

@@ -5,7 +5,7 @@
 ## 核心特性
 
 - **零成本独享限额 HTTPS**：基于香港 `zgo-hk` (`38.175.199.237`) + DuckDNS 免费二级域名 `https://lzx-mcp-hk.duckdns.org/mcp`（位于 Public Suffix List 独享 Let's Encrypt 限额，满足 Gemini 网页端强制 FQDN 校验）+ Caddy v2.11.9 自动签发 90 天 ECDSA P-256 域名证书（禁用 HTTP/3 与现有 HY2 `UDP 443` 零冲突）。
-- **零误报原生反向隧道 + 端到端主动看门狗**：使用微软原生签名 OpenSSH (`ssh.exe -N -T -R 127.0.0.1:18080:127.0.0.1:8765 zgo-hk`) 配合 `zgo-hk` `sshd` 保活（`ClientAliveInterval 15`, `ClientAliveCountMax 2`）、无窗口 `pythonw.exe` 智能退避守护（Named Mutex 单实例锁 + 孤儿 `ssh.exe` 自动清理 + 公共 Win32 `KILL_ON_JOB_CLOSE` Job Object 托管 + 每 20s 无代理直连 `https://38.175.199.237/healthz` 主动看门狗，本地网关健康但公网连续 2 次失败即强杀假活 `ssh.exe` 触发 2s 自愈重连）。
+- **零误报原生反向隧道 + 流量感知主动看门狗**：使用微软原生签名 OpenSSH (`ssh.exe -N -T -R 127.0.0.1:18080:127.0.0.1:8765 zgo-hk`) 配合 `zgo-hk` `sshd` 保活（`ClientAliveInterval 15`, `ClientAliveCountMax 2`）、无窗口 `pythonw.exe` 智能退避守护（Named Mutex 单实例锁 + 孤儿 `ssh.exe` 自动清理 + 公共 Win32 `KILL_ON_JOB_CLOSE` Job Object 托管 + 每 20s 流量感知主动看门狗：结合本地 `/healthz?detail=1` `tool_calls_total` 活跃流量守卫杜绝抖动误杀，区分 Caddy `HTTP 502/503/504` 快杀与出网超时 3 次阈值重试，触发 2s 自愈重连）。
 - **图片提速 30–200 倍 + 剪贴板/桌面对话直达**：全局 `ImageOptimizationMiddleware`（自动合并多 `TextContent` 块置于 `ImageContent` 之后，防止含截图管线或桌面无障碍树的前置文本在 Gemini 端丢失）与 `read_image_fast` 支持本地图片、`clipboard`（`Win+Shift+S` 剪贴板）与 `screen`（直出 WebP 跳过 PNG 中转，支持 `crop=[x,y,w,h]` 越界校验与 `all_screens`），编码低至 **60–70 ms**，直连 `38.175.199.237` 上传并返回 10 分钟 TTL `https://lzx-mcp-hk.duckdns.org/i/<id>.webp` 临时短链（`systemd timer` 每 5 分钟自动清理）。
 - **上下文极简 + 本地 Agent 级 V11 体验（精确暴露 8 个工具，节省 93%+ Token 且 100% 兼容 Gemini 安全策略）**：
   - **5 个高频直通工具**：
@@ -51,7 +51,7 @@ D:\projects\lzx-remote-mcp\
 │   └── server.py                    # 主入口、53 子工具缓存、steps 变量管线、8 工具全量活跃度与 /healthz RSS/调用遥测
 ├── tests/
 │   ├── test_v7_unit.py              # V7 核心逻辑本地单元测试套件（8/8 PASS）
-│   ├── test_v8_unit.py              # V8–V11 核心逻辑、稳定性与真机审计回归测试套件（20/20 PASS）
+│   ├── test_v8_unit.py              # V8–V12 核心逻辑、稳定性与真机审计回归测试套件（21/21 PASS）
 │   └── test_v9_deep_sim.py          # V9–V10 安全/并发/边界与真机审计回归测试套件（15/15 PASS）
 ├── scripts/                         # 运维、自启与端到端验收脚本
 │   ├── install-autostart.ps1        # 注册无窗口 pythonw 计划任务（开机/登录自启）
@@ -68,4 +68,4 @@ D:\projects\lzx-remote-mcp\
 - **复制 OAuth 授权口令（不回显）**：运行 `.\scripts\status.cmd -CopyPasscode`（或 `.\scripts\status.ps1 -CopyPasscode`）。
 - **Gemini 网页端接入**：打开 `https://gemini.google.com` → **Settings → Connected Apps → Custom apps**，填入 `https://lzx-mcp-hk.duckdns.org/mcp`，在授权确认页粘贴口令批准即可。
 - **公网全链路自检**：运行 `.\gateway\.venv\Scripts\python.exe .\scripts\e2e_verify.py`（24/24 项）。
-- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（43/43 项，0 警告，零污染 `logs/gateway.log`）。
+- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（44/44 项，0 警告，零污染 `logs/gateway.log`）。
