@@ -786,10 +786,12 @@ def build_gateway() -> FastMCP:
         ctx: Context | None = None,
     ) -> ToolResult:
         """Invoke an allowlisted subtool (browser_*, desktop_*, or serena_*) using structured JSON arguments,
-        OR execute a multi-step local pipeline in a single RTT via steps=[{tool_name, arguments}, ...].
+        OR execute a multi-step local pipeline in a single RTT via steps=[{tool_name, arguments}, ...]
+        (also supports {"sleep_ms": N} wait steps, 1..10000ms).
         Pipeline arguments support referencing prior step outputs via $steps[i].text, $steps[i].json.a.b[0],
-        $steps[i].int (first integer as int), $steps[i].num (first integer as string, e.g. browser tab_id),
-        or $prev.* equivalents (preserving native JSON types when used as a standalone value).
+        $steps[i].re(pattern) (regex capture extraction), $steps[i].int (first integer as int),
+        $steps[i].num (first integer as string, e.g. browser tab_id), or $prev.* equivalents
+        (preserving native JSON types when used as a standalone value).
         Use search and get_schema first if unsure of exact names or parameter schemas."""
         nonlocal last_gateway_activity_at, cua_last_active_at
         last_gateway_activity_at = time.monotonic()

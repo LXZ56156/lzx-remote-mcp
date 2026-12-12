@@ -588,7 +588,8 @@ class ConPTYShellPool:
                                     "running": False,
                                     "exit_code": exit_code,
                                     "cwd": new_cwd,
-                                    "elapsed_ms": cmd_elapsed_ms,
+                                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                                    "command_elapsed_ms": cmd_elapsed_ms,
                                     "truncated": truncated,
                                     "output": out_text,
                                 }
@@ -648,6 +649,11 @@ class ConPTYShellPool:
                                 else:
                                     body, truncated = truncate_output(raw_body, max_output_chars)
                                     compacted = False
+                                polled_offset = sess.active_polled_clean_offset
+                                delta_text: str | None = None
+                                if polled_offset > 0:
+                                    delta_raw = raw_body[polled_offset:].strip()
+                                    delta_text, _ = truncate_output(delta_raw, max_output_chars)
                                 exit_code = int(m.group(1)) if m.group(1) else 0
                                 cmd_elapsed_ms = round(float(int(m.group(2))), 1)
                                 new_cwd = m.group(3).replace("\n", "").strip()
@@ -658,12 +664,15 @@ class ConPTYShellPool:
                                     "ok": exit_code == 0,
                                     "session": session,
                                     "running": False,
+                                    "incremental": False,
                                     "exit_code": exit_code,
                                     "cwd": new_cwd,
                                     "elapsed_ms": cmd_elapsed_ms,
                                     "truncated": truncated,
                                     "output": body,
                                 }
+                                if delta_text is not None:
+                                    res["delta_output"] = delta_text
                                 if compacted:
                                     res["compacted"] = True
                                 return res
@@ -868,7 +877,12 @@ class ConPTYShellPool:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                 "truncated": truncated,
                 "output": partial,
-                "hint": f"Command exceeded {timeout_sec}s and remains alive in session '{session}'. Call shell_run(command='', session='{session}') to read more output, or reset=True to terminate.",
+                "hint": (
+                    f"Command exceeded {timeout_sec}s and remains alive in session '{session}'. "
+                    f"Call shell_run(command='', session='{session}') to poll, "
+                    f"raw_stdin=True to send input, interrupt=True to Ctrl+C without losing cwd/venv, "
+                    f"or reset=True to restart."
+                ),
             }
 
     def close_all(self) -> None:

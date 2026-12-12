@@ -208,6 +208,91 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(gw_log_handlers, [], "Importing gateway.server must not attach RotatingFileHandler to gateway.log")
 
+    async def test_audit_polish_five_fixes(self) -> None:
+        import inspect
+        import json
+        from fastmcp import FastMCP
+        import gateway.server as srv
+        from gateway.core_tools import register_core_tools
+        from gateway.image_middleware import ImagePipeline
+
+        # 1. call_subtool docstring documents sleep_ms and .re(pattern)
+        src = inspect.getsource(srv.build_gateway)
+        self.assertIn('{"sleep_ms": N}', src)
+        self.assertIn("$steps[i].re(pattern)", src)
+
+        # 2 & 4 & 5. Timeout hint, polling completion incremental=False + delta_output, raw_stdin elapsed_ms split
+        pool = ConPTYShellPool()
+        try:
+            r_to = await pool.run(
+                "Write-Output 'part_a'; Start-Sleep -Milliseconds 2200; Write-Output 'part_b'",
+                session="ut_v8_polish",
+                timeout_sec=1.0,
+            )
+            self.assertTrue(r_to.get("timed_out"))
+            self.assertIn("interrupt=True", r_to.get("hint", ""))
+            self.assertIn("raw_stdin=True", r_to.get("hint", ""))
+
+            await asyncio.sleep(2.5)
+            r_done = await pool.run("", session="ut_v8_polish", timeout_sec=5.0)
+            self.assertTrue(r_done["ok"])
+            self.assertFalse(r_done["running"])
+            self.assertIs(r_done.get("incremental"), False)
+            self.assertIn("part_a", r_done["output"])
+            self.assertIn("part_b", r_done["output"])
+            self.assertIn("part_b", r_done.get("delta_output", ""))
+            self.assertNotIn("part_a", r_done.get("delta_output", ""))
+
+            # 5. raw_stdin exit() elapsed_ms reflects step latency, command_elapsed_ms reflects total process duration
+            r_repl_start = await pool.run("python -i -q", session="ut_v8_polish_repl", timeout_sec=1.5)
+            self.assertTrue(r_repl_start.get("timed_out"))
+            await asyncio.sleep(1.5)
+            r_repl_exit = await pool.run("exit()", session="ut_v8_polish_repl", raw_stdin=True, timeout_sec=5.0)
+            self.assertTrue(r_repl_exit["ok"])
+            self.assertFalse(r_repl_exit["running"])
+            self.assertIn("command_elapsed_ms", r_repl_exit)
+            self.assertGreaterEqual(float(r_repl_exit["command_elapsed_ms"]), 2500.0)
+            self.assertLess(float(r_repl_exit["elapsed_ms"]), float(r_repl_exit["command_elapsed_ms"]))
+        finally:
+            await pool.run("", session="ut_v8_polish", close=True)
+            await pool.run("", session="ut_v8_polish_repl", close=True)
+            pool.close_all()
+
+        # 3. Newly created text & xlsx files support mode='undo' (deletes newly created file cleanly)
+        mcp = FastMCP("ut_polish_undo")
+        dummy_pool = ConPTYShellPool()
+        dummy_pipe = ImagePipeline(public_base_url="https://example.invalid", upload_token="")
+        register_core_tools(mcp, shell_pool=dummy_pool, image_pipeline=dummy_pipe)
+        try:
+            with tempfile.TemporaryDirectory(prefix="lzx_ut_undo_new_") as td:
+                f_txt = Path(td) / "brand_new.txt"
+                r_w = await mcp.call_tool("write_or_edit_file", {"path": str(f_txt), "mode": "write", "content": "hello\n", "verify": False})
+                self.assertTrue(json.loads(r_w.content[0].text)["ok"])
+                self.assertTrue(f_txt.exists())
+
+                r_u = await mcp.call_tool("write_or_edit_file", {"path": str(f_txt), "mode": "undo", "verify": False})
+                d_u = json.loads(r_u.content[0].text)
+                self.assertTrue(d_u["ok"])
+                self.assertTrue(d_u.get("deleted_new_file"))
+                self.assertFalse(f_txt.exists())
+
+                f_xlsx = Path(td) / "brand_new.xlsx"
+                r_xw = await mcp.call_tool(
+                    "write_or_edit_file",
+                    {"path": f"{f_xlsx}#S1!A1:B1", "mode": "write", "content": '[["A", 1]]', "verify": False},
+                )
+                self.assertTrue(json.loads(r_xw.content[0].text)["ok"])
+                self.assertTrue(f_xlsx.exists())
+
+                r_xu = await mcp.call_tool("write_or_edit_file", {"path": str(f_xlsx), "mode": "undo", "verify": False})
+                d_xu = json.loads(r_xu.content[0].text)
+                self.assertTrue(d_xu["ok"])
+                self.assertTrue(d_xu.get("deleted_new_file"))
+                self.assertFalse(f_xlsx.exists())
+        finally:
+            await dummy_pipe.aclose()
+            dummy_pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

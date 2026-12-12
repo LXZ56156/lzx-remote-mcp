@@ -137,3 +137,9 @@
     - `gateway/server.py`：`uvicorn.run` 新增 `timeout_keep_alive=120`（`UVICORN_KEEP_ALIVE_SEC`，高于 Caddy `keepalive 90s`），根治跨隧道空闲连接临界关闭导致的偶发 Caddy `502 Bad Gateway`；将 `RotatingFileHandler` 日志初始化由模块顶层迁入 `main()` 的 `_configure_logging()`，彻底隔离单元测试与生产 `logs/gateway.log`。
     - `scripts/status.ps1`：`[3]` TLS 证书检测新增 `ssh zgo-hk` 本地 `openssl` 回退，在直连 `duckdns.org` SNI 受阻环境下仍可准确输出证书签发方与剩余天数。
     - `tests/test_v8_unit.py`：新增 `test_server_keepalive_and_no_import_time_file_handler` 回归测试（33/33 PASS，`gateway.log` 增量 0 行）。
+
+  - **云端深度全功能体检 5 项体验打磨（34/34 单测 + 24/24 E2E + 重启复验 PASS）**：
+    - `gateway/server.py`：`call_subtool` docstring 补齐 `{"sleep_ms": N}` 等待步与 `$steps[i].re(pattern)` / `$prev.re(pattern)` 正则提取说明，与实现 100% 对齐。
+    - `gateway/shell_pool.py`：超时 `hint` 补齐 `raw_stdin=True` 与 `interrupt=True` 提示；`command=""` 轮询完成分支显式标注 `incremental: false` 并在存在前置轮询偏移时附带 `delta_output` 增量尾段（保留完整 `output` 兼容 E2E）；`raw_stdin=True` 退出完成分支将 `elapsed_ms` 改为本次输入响应耗时并新增 `command_elapsed_ms` 记录整段交互进程总时长。
+    - `gateway/core_tools.py`：`_UNDO_HISTORY` 支持 `None` 哨兵标记新建文本/`append`/`.xlsx` 文件，首次创建后调用 `mode="undo"` 可直接删除新建文件（`deleted_new_file: true`）并清理观察缓存。
+    - `tests/test_v8_unit.py`：新增 `test_audit_polish_five_fixes` 全量回归覆盖上述 5 项（**34/34 PASS**）。

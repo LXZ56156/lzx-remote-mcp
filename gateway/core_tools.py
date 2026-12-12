@@ -39,8 +39,9 @@ _STREAMING_FILE_THRESHOLD = 1024 * 1024  # 1 MB
 
 # Observed-file CAS snapshot table (LRU bounded): resolved_path -> (mtime_ns, sha256[:8])
 _OBSERVED_FILES: OrderedDict[str, tuple[int, str]] = OrderedDict()
-# Ring-buffer undo snapshots (LRU & total-bytes bounded): resolved_path -> deque[raw_bytes]
-_UNDO_HISTORY: OrderedDict[str, deque[bytes]] = OrderedDict()
+# Ring-buffer undo snapshots (LRU & total-bytes bounded): resolved_path -> deque[raw_bytes | None]
+# None represents a file that did not exist before the write (mode='undo' removes the newly created file).
+_UNDO_HISTORY: OrderedDict[str, deque[bytes | None]] = OrderedDict()
 _UNDO_TOTAL_BYTES = 0
 _STATE_LOCK = threading.Lock()
 _SECRETS_ROOT_RESOLVED = SECRETS_DIR.resolve(strict=False)
@@ -166,9 +167,9 @@ def _record_observed(key: str, fp: tuple[int, str]) -> None:
             _OBSERVED_FILES.popitem(last=False)
 
 
-def _push_undo(key: str, raw_bytes: bytes) -> None:
+def _push_undo(key: str, raw_bytes: bytes | None) -> None:
     global _UNDO_TOTAL_BYTES
-    size = len(raw_bytes)
+    size = len(raw_bytes) if raw_bytes is not None else 0
     if size > _MAX_UNDO_TOTAL_BYTES:
         return
 
@@ -182,7 +183,8 @@ def _push_undo(key: str, raw_bytes: bytes) -> None:
 
         while len(dq) >= _MAX_UNDO_PER_FILE:
             old = dq.popleft()
-            _UNDO_TOTAL_BYTES -= len(old)
+            if old is not None:
+                _UNDO_TOTAL_BYTES -= len(old)
 
         dq.append(raw_bytes)
         _UNDO_TOTAL_BYTES += size
@@ -192,25 +194,27 @@ def _push_undo(key: str, raw_bytes: bytes) -> None:
             oldest_key, oldest_dq = next(iter(_UNDO_HISTORY.items()))
             if oldest_dq:
                 evicted = oldest_dq.popleft()
-                _UNDO_TOTAL_BYTES -= len(evicted)
+                if evicted is not None:
+                    _UNDO_TOTAL_BYTES -= len(evicted)
             if not oldest_dq:
                 _UNDO_HISTORY.pop(oldest_key, None)
 
 
-def _pop_undo(key: str) -> tuple[bytes | None, int]:
+def _pop_undo(key: str) -> tuple[bool, bytes | None, int]:
     global _UNDO_TOTAL_BYTES
     with _STATE_LOCK:
         dq = _UNDO_HISTORY.get(key)
         if not dq:
-            return None, 0
+            return False, None, 0
         data = dq.pop()
-        _UNDO_TOTAL_BYTES = max(0, _UNDO_TOTAL_BYTES - len(data))
+        if data is not None:
+            _UNDO_TOTAL_BYTES = max(0, _UNDO_TOTAL_BYTES - len(data))
         remaining = len(dq)
         if not dq:
             _UNDO_HISTORY.pop(key, None)
         else:
             _UNDO_HISTORY.move_to_end(key)
-        return data, remaining
+        return True, data, remaining
 
 
 def _file_fingerprint(path: Path, raw_bytes: bytes | None = None) -> tuple[int, str]:
@@ -990,8 +994,7 @@ def _write_xlsx_range(
         buf = io.BytesIO()
         wb.save(buf)
         data = buf.getvalue()
-        if orig_xlsx_bytes is not None:
-            _push_undo(resolved_key, orig_xlsx_bytes)
+        _push_undo(resolved_key, orig_xlsx_bytes)
         _atomic_write_bytes(path, data)
         resolved_key = str(path.resolve())
         _record_observed(resolved_key, _file_fingerprint(path, data))
@@ -1523,9 +1526,22 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 return {"ok": True, "mode": "move", "source": str(p), "destination": str(dst_path)}, False
 
             if mode == "undo":
-                prev_bytes, remaining = _pop_undo(resolved_key)
-                if prev_bytes is None:
+                has_undo, prev_bytes, remaining = _pop_undo(resolved_key)
+                if not has_undo:
                     return {"ok": False, "error": f"No undo snapshot available for: {p}"}, False
+                if prev_bytes is None:
+                    existed_before_unlink = p.exists()
+                    p.unlink(missing_ok=True)
+                    with _STATE_LOCK:
+                        _OBSERVED_FILES.pop(resolved_key, None)
+                    return {
+                        "ok": True,
+                        "path": str(p),
+                        "mode": "undo",
+                        "deleted_new_file": True,
+                        "existed": existed_before_unlink,
+                        "remaining_undo": remaining,
+                    }, False
                 p.parent.mkdir(parents=True, exist_ok=True)
                 _atomic_write_bytes(p, prev_bytes)
                 _record_observed(resolved_key, _file_fingerprint(p, prev_bytes))
@@ -1641,8 +1657,10 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 if orig_bytes is not None:
                     old_norm, eol, bom_w, _, enc_w = _read_text_with_format(p)
                     _push_undo(resolved_key, orig_bytes)
-                elif "\r\n" in content:
-                    eol = "\r\n"
+                else:
+                    if "\r\n" in content:
+                        eol = "\r\n"
+                    _push_undo(resolved_key, None)
                 written = _write_text_with_format(p, content, eol, bom_w, enc_w)
                 resolved_key = str(p.resolve(strict=False))
                 _record_observed(resolved_key, _file_fingerprint(p, written))
@@ -1683,6 +1701,8 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 encoded = out_add.encode(enc_a)
 
                 if orig_bytes is None and orig_size == 0:
+                    if not p.exists():
+                        _push_undo(resolved_key, None)
                     _atomic_write_bytes(p, encoded)
                     resolved_key = str(p.resolve(strict=False))
                     _record_observed(resolved_key, _file_fingerprint(p, encoded))
