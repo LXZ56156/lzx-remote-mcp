@@ -44,12 +44,15 @@ def _configure_logging() -> None:
 
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+TUNNEL_HOST = os.environ.get("LZX_TUNNEL_HOST", "vps-do-mcp").strip() or "vps-do-mcp"
 TUNNEL_FORWARD_SPEC = "127.0.0.1:18080:127.0.0.1:8765"
+IMAGE_FORWARD_SPEC = "127.0.0.1:18081:127.0.0.1:18081"
 MUTEX_NAME = "Global\\LZX-RemoteMCP-Tunnel-Supervisor-Mutex"
 LOCAL_MUTEX_NAME = "Local\\LZX-RemoteMCP-Tunnel-Supervisor-Mutex"
 
 LOCAL_HEALTHZ_URL = os.environ.get("LZX_LOCAL_HEALTHZ_URL", "http://127.0.0.1:8765/healthz?detail=1")
-PUBLIC_HEALTHZ_URL = os.environ.get("LZX_PUBLIC_HEALTHZ_URL", "https://38.175.199.237/healthz")
+PUBLIC_HEALTHZ_URL = os.environ.get("LZX_PUBLIC_HEALTHZ_URL", "https://lzx-mcp-hk.duckdns.org/healthz")
+WATCHDOG_PROXY_URL = os.environ.get("LZX_WATCHDOG_PROXY", "http://127.0.0.1:7897").strip()
 WATCHDOG_INTERVAL_SEC = max(5.0, float(os.environ.get("LZX_TUNNEL_WATCHDOG_INTERVAL", "20")))
 WATCHDOG_GRACE_SEC = max(2.0, float(os.environ.get("LZX_TUNNEL_WATCHDOG_GRACE", "12")))
 WATCHDOG_PROBE_TIMEOUT_SEC = max(1.0, float(os.environ.get("LZX_TUNNEL_WATCHDOG_TIMEOUT", "8")))
@@ -59,9 +62,13 @@ ERROR_ALREADY_EXISTS = 183
 
 
 def _probe_http_detail(url: str, *, timeout: float = WATCHDOG_PROBE_TIMEOUT_SEC) -> tuple[bool, int | None, str]:
-    """Direct (no-proxy) HTTP(S) health probe returning (ok, status_code, reason)."""
+    """HTTP(S) health probe returning (ok, status_code, reason).
+    Uses WATCHDOG_PROXY_URL when configured (needed to reach vps-do HTTPS from LZX)."""
     try:
-        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+        proxy_map: dict[str, str] = {}
+        if WATCHDOG_PROXY_URL and WATCHDOG_PROXY_URL.lower() not in ("none", "direct", "off"):
+            proxy_map = {"http": WATCHDOG_PROXY_URL, "https": WATCHDOG_PROXY_URL}
+        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler(proxy_map)]
         if url.startswith("https://"):
             handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
         opener = urllib.request.build_opener(*handlers)
@@ -216,14 +223,15 @@ def acquire_single_instance_mutex() -> int | None:
 
 
 def cleanup_orphan_tunnel_ssh() -> int:
-    """Terminate any lingering ssh.exe processes holding our -R 127.0.0.1:18080:127.0.0.1:8765 zgo-hk tunnel."""
+    """Terminate any lingering ssh.exe processes holding our -R 127.0.0.1:18080:127.0.0.1:8765 tunnel."""
     if sys.platform != "win32":
         return 0
     ps = shutil.which("pwsh") or shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
     script = (
         "$killed = @();"
         "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Where-Object { "
-        "$_.CommandLine -and $_.CommandLine -like '*127.0.0.1:18080:127.0.0.1:8765*' -and $_.CommandLine -like '*zgo-hk*' "
+        "$_.CommandLine -and $_.CommandLine -like '*127.0.0.1:18080:127.0.0.1:8765*' -and "
+        "($_.CommandLine -like '*vps-do-mcp*' -or $_.CommandLine -like '*zgo-hk*') "
         "} | ForEach-Object { "
         "try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $killed += $_.ProcessId } catch {} "
         "};"
@@ -279,13 +287,19 @@ def main() -> None:
         "-o", "Compression=no",
         "-o", "ConnectTimeout=10",
         "-R", TUNNEL_FORWARD_SPEC,
-        "zgo-hk",
+        "-L", IMAGE_FORWARD_SPEC,
+        TUNNEL_HOST,
     ]
 
     while True:
         t0 = time.monotonic()
         port_forward_failed = False
-        logger.info("Starting hidden OpenSSH reverse tunnel -> zgo-hk (127.0.0.1:18080 -> 127.0.0.1:8765)")
+        logger.info(
+            "Starting hidden OpenSSH tunnel -> %s (-R %s, -L %s)",
+            TUNNEL_HOST,
+            TUNNEL_FORWARD_SPEC,
+            IMAGE_FORWARD_SPEC,
+        )
         proc: subprocess.Popen[str] | None = None
         watchdog_stop = threading.Event()
         watchdog_thread: threading.Thread | None = None

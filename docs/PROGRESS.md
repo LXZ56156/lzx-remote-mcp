@@ -1,15 +1,16 @@
 # 项目进度跟踪（`lzx-remote-mcp`）
 
-最后更新：2026-12-12
+最后更新：2026-12-13
 
-## 当前生产状态总览（V13 稳定封版 / v1.0 Freeze）
+## 当前生产状态总览（V16 稳定封版 / v1.0 Freeze）
 
 | 维度 | 当前状态 |
 | :--- | :--- |
-| **公网入口 / 证书** | `https://lzx-mcp-hk.duckdns.org/mcp`（Let's Encrypt ECDSA P-256，有效期至 2027-03-12） |
+| **公网入口 / 证书** | `https://lzx-mcp-hk.duckdns.org/mcp` → **`vps-do` (`24.199.121.61`)** Nginx TCP 443 HTTP/2（Let's Encrypt YE2 ECDSA P-256，有效期至 `2027-03-13`，`lzx-mcp-cert-renew.timer` 自动续签） |
+| **隧道与图床链路** | OpenSSH `vps-do-mcp`（受限用户 `lzx-mcp-tunnel`，经本机 `127.0.0.1:7897` HTTP CONNECT + Clash `香港节点` 防自环），双向 `-R 127.0.0.1:18080:127.0.0.1:8765` + `-L 127.0.0.1:18081:127.0.0.1:18081` |
 | **工具预算 / 子系统** | 精确 **8** 顶层工具（5 直通 + 3 声明式路由），收纳 **53** 子工具：`codex-browser`(16) + `codex-cua`(14) + 懒加载 `Serena`(23) |
-| **守护与自愈** | 无窗口 `pythonw.exe` 计划任务 + Win32 `KILL_ON_JOB_CLOSE` Job Object + 隧道活跃流量守卫看门狗（HTTP 502/503/504 快杀 + 出网抖动防误杀） |
-| **回归验收基线** | 本地单元测试 **45/45 PASS** ｜ 公网 E2E **25/25 PASS** ｜ `scripts/status.ps1` 全绿 |
+| **守护与自愈** | 无窗口 `pythonw.exe` 计划任务 + Win32 `KILL_ON_JOB_CLOSE\|BREAKAWAY_OK` Job Object（支持 `shell_run(detach=True)` 独立脱离长任务）+ Streamable HTTP 8h 会话保活 + ConPTY 运行中会话防误杀 + 同会话并发快速 `busy` 与 25s 单次超时封顶 + 真实网页端全链路错误遥测（`logs/errors.jsonl` + `scripts/error_report.py`）+ 隧道活跃流量守卫看门狗 |
+| **回归验收基线** | 本地单元测试 **48/48 PASS** ｜ 公网 E2E **25/25 PASS** ｜ `scripts/status.ps1` 全绿 |
 | **维护模式** | **稳定封版（v1.0 Freeze）**——停止主动找茬式重构，转为真实使用痛点驱动维护 |
 | **历史路线图归档** | V3–V8 审计与优化路线图已统一归档至 `docs/archive/` |
 
@@ -194,6 +195,20 @@
   - **V13 多对话并发痛点定向加固（`default` 会话自动隔离，45/45 单测 + 25/25 E2E + 重启复验 PASS）**：
     - `gateway/core_tools.py`：新增 `_resolve_shell_session_key`，当 `shell_run` 使用默认 `session="default"` 且请求携带协商的 HTTP `mcp-session-id`（Stateful Streamable HTTP，如 Gemini 网页端多对话并发）时，自动映射至独立内部池键 `default__<sid[:12]>`，对外响应的 `session` 字段与 `hint`/`error` 提示仍透明还原为 `"default"`；无头/无状态客户端（如 MCP `2026-07-28` 无 `mcp-session-id` 请求）安全回退共享 `"default"` 防止逐次派生泄漏进程；显式自定义 `session` 名仍支持跨对话共享。
     - `tests/test_v8_unit.py` & `scripts/e2e_verify.py`：新增 `test_v13_default_shell_session_auto_isolation` 单测与公网 `5g` 双有状态会话并发 `default` 隔离验收（实测双对话独立 PID `3564!=33940`、真并行 `3.82s`、`cwd`/环境变量完全隔离且 `close=True` 零泄漏回收；**45/45 PASS**，公网 E2E **25/25 PASS**，`status.ps1` 全绿）。
-- [ ] **待执行：`zgo-hk` 到期边缘节点迁移至 `vps-do`（2026-12-12 预检定稿，详见 `docs/MIGRATION_VPS_DO_PLAN.md`）**
-  - 已完成 `v6vps`（原 HKCloudX `#1291840`）与 `vps-do`（`24.199.121.61`）只读实测：`v6vps` 仅纯 IPv6 入口且共享 IPv4 NAT 端口丢包严重（上传 0.10–0.34 MB/s、建连 4.8–26.3 s），不适合作为主力；`vps-do` 独享 IPv4、TCP 443 空闲且已有 Nginx/ACME、到 Gemini 145 ms / API 60.6 ms，确定为首选替代节点。
-  - 已梳理 3 项迁移要点（Clash 为 `24.199.121.61/32` 避开 `DO-SFO3-HY2` 自环、按现网规范建独立 `lzx-mcp-tunnel` SSH 用户放行 `-R`/`-L`、图床改走 SSH `-L 127.0.0.1:18081` 正向转发）与完整灰度/回滚步骤，待 `zgo-hk` 到期前择机执行。
+  - **V14 长任务会话保护、8h MCP 保活与 `detach=True` 独立后台脱离（2026-12-13，46/46 单测 + 25/25 E2E + 重启复验 PASS）**：
+    - `gateway/shell_pool.py`：`ConPTYShellPool.reclaim_idle_sessions()` 禁止按 `idle_timeout_sec` 回收仍有活跃前景命令（`active_token is not None` 且进程存活）的 ConPTY 会话，新增 `last_output_at` 与 `/healthz` `conpty.busy_sessions` 观测字段；新增 `spawn_detached_command()` 以 `CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` 启动完全脱离网关生命周期的后台 `pwsh` 进程（日志自动落盘、父侧句柄零泄漏）。
+    - `gateway/config.py` & `gateway/server.py`：新增 `LZX_MCP_SESSION_IDLE_SEC`（默认 **`28800`s / 8 小时**，替代原 30 分钟 `1800s`）与 `LZX_CONPTY_IDLE_SEC`（默认 `1800s`），根治等待 >30 分钟后 Gemini 网页端撞上 `MCP session with server terminated`。
+    - `gateway/win_job.py` & `gateway/core_tools.py`：网关 Job Object 开启 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`（常规子进程仍 100% 随网关同步回收，显式脱离进程可合法跳出）；`shell_run` 新增可选参数 `detach: bool = False`、`log_path: str | None = None`（严格维持 8 顶层工具预算）。
+    - `tests/test_v8_unit.py`：新增 `test_v14_long_running_session_protection_and_detach`（全量单测 **46/46 PASS**，重启网关后公网 E2E **25/25 PASS**，`status.ps1` 全绿）。
+  - **V15 `shell_run` 并发快速退避、大输出尾窗口扫描与单次超时封顶（2026-12-13，47/47 单测 + 25/25 E2E + 重启复验 PASS）**：
+    - `gateway/config.py` & `gateway/shell_pool.py`：新增 `LZX_SHELL_MAX_TIMEOUT_SEC`（默认 `25s`）封顶单次同步等待，杜绝调用方传 `60s`–`300s` 撞穿 Gemini 客户端硬超时；同会话并发新命令在 `sess._lock` 上短等 `0.35s` 仍被占用时立刻返回 `ok: false, busy: true, still_running: true`，避免无心跳排队断连；`get_or_create` 拆分 per-session 初始化锁允许跨会话真正并行派生；新增零拷贝尾窗口 `_search_end_marker`（仅扫描末 `8192` 字符），将大输出（如 `rg` 刷屏）下的事件循环正则扫描降至 $O(1)$。
+    - `gateway/core_tools.py`：更新 `shell_run` docstring，明确并发需传不同 `session` 名、大目录检索优先用 `search_files` 及 `25s` 单次超时上限。
+    - `tests/test_v8_unit.py`：新增 `test_v15_concurrent_busy_fastfail_tail_scan_and_timeout_cap`（全量单测 **47/47 PASS**，重启网关后公网 E2E **25/25 PASS**，`status.ps1` 全绿）。
+  - **V16 真实网页端全链路报错收集与一键复盘机制（2026-12-13，48/48 单测 + 25/25 E2E + 重启复验 PASS）**：
+    - `gateway/server.py`：新增最外层 `_ErrorTelemetryASGI` 中间件（通过 `ContextVar` 向下游透传 `source`（`gemini-web`/`web-other`/`local`/`e2e`）与 `sid`（`Mcp-Session-Id` 前 8 位），捕获所有 HTTP `>=400` 响应如 `404 session_not_found`、`POST /mcp` 客户端中途取消 `client_cancelled`（自动排除常规 `GET /mcp` SSE 5 分钟轮换）及未处理异常）；升级 `_GatewayActivityMiddleware` 为 `_extract_tool_error` 精准归类 `busy`/`timed_out`/`exited`/`interrupted`/`exit_N`/`logical_error`/`exception` 并脱敏写入专用轮转流 `logs/errors.jsonl`（5 MB × 3）；`/healthz?detail=1` 新增 `errors_total_web` 与 `recent_web_errors`（最近 20 条真实网页端报错）。
+    - `scripts/error_report.py`：新增零依赖一键复盘脚本（默认 `--web-only` 过滤本地/E2E 噪音，支持 `--hours`、`--all`、`--recent`、`--json`），聚合 Top 报错排行、`404`/`client_cancelled` 热点与最近脱敏现场。
+    - `tests/test_v8_unit.py`：新增 `test_v16_error_telemetry_asgi_tool_errors_and_report`（全量单测 **48/48 PASS**，重启网关后公网 E2E **25/25 PASS**，`error_report.py` 与 `status.ps1` 全绿）。
+- [x] **M12：`zgo-hk` 边缘节点无缝迁移至 `vps-do`（2026-12-13 完成，48/48 单测 + 25/25 公网 E2E + `status.ps1` 全绿，详见 `docs/MIGRATION_VPS_DO_PLAN.md`）**
+  - 完成 Clash Verge 防自环规则持久化与热重载（`IP-CIDR,24.199.121.61/32,香港节点,no-resolve` 与 `DOMAIN,lzx-mcp-hk.duckdns.org,香港节点`），彻底消除 `DO-SFO3-HY2` ACL 自环拦截。
+  - 在 `vps-do` 完成备份、受限隧道用户 `lzx-mcp-tunnel`（`00-02-lzx-mcp-tunnel.conf`）、短链图床 `lzx-img-upload`（`127.0.0.1:18081`）与 5 分钟清理定时器、UFW `443/tcp` 放行、复用 `/opt/venera-certbot/bin/certbot` 签发 Let's Encrypt YE2 ECDSA P-256 证书（有效期至 `2027-03-13`）、Nginx TCP 443 HTTP/2 站点与 `lzx-mcp-cert-renew.timer` 自动续签，全程零干扰 `hysteria-server`、`hy2-dnsmasq` 与 `venera`。
+  - 完成 LZX 本机适配（`scripts/ssh_http_proxy.py`、`~/.ssh/config` `Host vps-do-mcp`、`gateway/config.py` 走 `-L 18081` 图床上传、`scripts/tunnel_supervisor.pyw` 双向转发与代理看门狗、`scripts/start-tunnel.ps1`、`scripts/status.ps1`、`scripts/e2e_verify.py`），重启计划任务后经公网 `https://lzx-mcp-hk.duckdns.org` 全量验收 **25/25 PASS**、`status.ps1` 全项绿灯，Gemini 网页端 Custom App URL 与 OAuth 状态无缝保留无需重新绑定。

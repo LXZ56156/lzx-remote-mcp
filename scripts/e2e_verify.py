@@ -535,9 +535,9 @@ async def main() -> None:
             assert webp_kb < 150, f"WebP too large: {webp_kb:.1f}KB"
             m_url = re.search(r"https://lzx-mcp-hk\.duckdns\.org/i/([A-Za-z0-9_.-]+\.webp)", "\n".join(txt_blocks))
             assert m_url, f"Missing short URL in text blocks: {txt_blocks}"
-            # Verify via direct IP to avoid local Clash loopback on duckdns.org
-            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as hc:
-                g = await hc.get(f"https://38.175.199.237/i/{m_url.group(1)}")
+            # Verify ephemeral /i/ short URL via public HTTPS (uses system proxy if configured)
+            async with httpx.AsyncClient(timeout=15.0) as hc:
+                g = await hc.get(m_url.group(0))
                 assert g.status_code == 200 and len(g.content) > 100
             print(f"[PASS] 4. Dual-mode read_image_fast: {webp_kb:.1f}KB WebP in {img_ms:.0f}ms + HTTP 200 short URL ({m_url.group(0)})")
         finally:

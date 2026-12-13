@@ -26,7 +26,8 @@ from PIL import Image, ImageGrab, ImageOps
 
 from .config import SECRETS_DIR, find_pwsh
 from .image_middleware import ImagePipeline
-from .shell_pool import ConPTYShellPool, truncate_output
+from .media_pipeline import MEDIA_EXTENSIONS, prepare_media_for_upload
+from .shell_pool import ConPTYShellPool, spawn_detached_command, truncate_output
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif"}
 RICH_DOC_EXTENSIONS = {".pdf", ".docx", ".xlsx"}
@@ -1303,17 +1304,32 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         max_output_chars: int = 16000,
         compact: bool = True,
         redact_secrets: bool = False,
+        detach: bool = False,
+        log_path: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Run a PowerShell command in a persistent stateful Windows ConPTY session.
         Working directory, env vars, local variables, and venv persist across calls with the same session name.
         The 'default' session is automatically isolated per conversation; pass a custom session name to share across conversations.
+        For concurrent commands in the same conversation, pass distinct session names (e.g. session='s2')—concurrent calls to the same busy session fail fast with busy=True instead of hanging.
+        For large directory file/content searches, prefer search_files (built-in ignore rules and result caps) over running raw rg/Get-ChildItem here.
+        Single-call wait timeout defaults to 15s and is capped at 25s (longer commands return timed_out=True, still_running=True for polling).
         Supports multi-line scripts, quotes, and here-strings cleanly.
         Pass command='' to poll output/completion of a still-running command (waits up to 5s per poll), raw_stdin=True to feed raw input
         to an interactive REPL/prompt (e.g. python -i, gdb, ssh, y/n), interrupt=True to send Ctrl+C
         without losing cwd/venv, close=True to terminate and free the session without respawning,
         reset=True to restart the session, or compact=False for verbatim raw output.
+        Pass detach=True (with optional log_path) to launch a long-running background job/tunnel as an independent OS process
+        that breaks away from the gateway Job Object and survives MCP session resets and gateway restarts.
         Pass redact_secrets=True to redact high-confidence secrets/tokens in output (default False)."""
+        if detach:
+            return await asyncio.to_thread(
+                spawn_detached_command,
+                command,
+                cwd=cwd,
+                log_path=log_path,
+            )
+
         pool_session = _resolve_shell_session_key(session, ctx)
 
         async def _on_progress(progress: float, total: float, message: str) -> None:
@@ -1489,6 +1505,13 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 "ok": False,
                 "path": str(p),
                 "error": f"'{p.name}' is an image ({fsize/1024:.1f} KB). Call read_image_fast(path='{p}') for 100x faster WebP + short-URL viewing.",
+            }
+        if ext in MEDIA_EXTENSIONS:
+            fsize = await asyncio.to_thread(lambda: p.stat().st_size)
+            return {
+                "ok": False,
+                "path": str(p),
+                "error": f"'{p.name}' is a video/audio media file ({fsize/1024/1024:.2f} MB). Call read_image_fast(path='{p}') for native multimodal proxy + 10-min HTTPS short-URL delivery.",
             }
         try:
             if ext in RICH_DOC_EXTENSIONS:
@@ -2138,9 +2161,14 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         upload_url: bool = True,
         crop: list[int] | None = None,
         all_screens: bool = False,
+        media_preset: str = "balanced",
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        audio_only: bool = False,
     ) -> ToolResult:
-        """Ultra-fast dual-mode image reader: EXIF-fixes and compresses any local image to WebP
-        (reducing 8MB PNG to ~80-130KB) AND uploads a 10-minute ephemeral HTTPS short URL.
+        """Ultra-fast dual-mode image & native video/audio reader:
+        - Images (.png/.jpg/.webp/etc.): EXIF-fixes and compresses to WebP + uploads a 10-minute ephemeral HTTPS short URL.
+        - Video/Audio (.mp4/.mov/.mkv/.webm/.mp3/.m4a/.wav/etc.): probes via ffprobe, passes small H.264+AAC MP4/audio (<12MB) through losslessly or transcodes larger clips with NVENC/x264 adaptive presets (media_preset='balanced'|'fast'|'high'|'source', optional start_sec/end_sec trim or audio_only=True), and uploads a 10-minute ephemeral HTTPS short URL (up to 50MB) for native cloud multimodal viewing.
         Special path values:
         - 'clipboard': capture the current Windows clipboard image directly (e.g. after Win+Shift+S).
         - 'screen': capture a fresh desktop screenshot directly (skip PNG round-trip; set all_screens=True for multi-monitor).
@@ -2215,6 +2243,58 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 label = "screen(all)" if all_screens else "screen"
             else:
                 p = Path(path).expanduser()
+                if p.suffix.lower() in MEDIA_EXTENSIONS:
+                    if _is_blocked_secret_path(p):
+                        return ToolResult(
+                            content=[TextContent(type="text", text="Access denied: .secrets directory is protected by LZX security policy.")],
+                            is_error=True,
+                        )
+                    if not p.exists() or not p.is_file():
+                        return ToolResult(
+                            content=[TextContent(type="text", text=f"Media file not found: {p}")],
+                            is_error=True,
+                        )
+                    out_path, cleanup_temp, out_ext, content_type, media_meta = await prepare_media_for_upload(
+                        p,
+                        media_preset=media_preset,
+                        start_sec=start_sec,
+                        end_sec=end_sec,
+                        audio_only=audio_only,
+                    )
+                    try:
+                        media_url, upload_ms, upload_err = await image_pipeline.upload_media_file(
+                            out_path, out_ext, content_type
+                        )
+                    finally:
+                        if cleanup_temp:
+                            out_path.unlink(missing_ok=True)
+                    if not media_url:
+                        return ToolResult(
+                            content=[TextContent(type="text", text=f"Failed to upload media '{p.name}': {upload_err or 'unknown error'}")],
+                            is_error=True,
+                        )
+                    media_meta["upload_ms"] = upload_ms
+                    media_meta["url"] = media_url
+                    dim_str = (
+                        f"{media_meta['width']}x{media_meta['height']} "
+                        if media_meta.get("width") and media_meta.get("height")
+                        else ""
+                    )
+                    dur_str = f"{media_meta['duration_sec']}s" if media_meta.get("duration_sec") is not None else "?s"
+                    orig_mb = media_meta["orig_bytes"] / (1024 * 1024)
+                    out_mb = media_meta["out_bytes"] / (1024 * 1024)
+                    header = (
+                        f"Source: {p.name}\n"
+                        f"[Media {media_meta['media_kind'].upper()} {media_meta['mode']} ({media_meta['encoder']}, preset={media_meta['preset']}) | "
+                        f"{dim_str}{dur_str} | {orig_mb:.2f}MB -> {out_mb:.2f}MB | "
+                        f"transcode {media_meta['transcode_ms']}ms | upload {upload_ms}ms]\n"
+                        f"Media URL (10m TTL): {media_url}\n"
+                        f"Metadata: {json.dumps(media_meta, ensure_ascii=False)}"
+                    )
+                    return ToolResult(
+                        content=[TextContent(type="text", text=header)],
+                        meta=media_meta,
+                    )
                 raw, cropped_im, orig_len, load_err = await asyncio.to_thread(_sync_load_and_crop_file, p)
                 if load_err:
                     return ToolResult(content=[TextContent(type="text", text=load_err)], is_error=True)

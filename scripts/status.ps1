@@ -54,15 +54,15 @@ try {
       try {
         $h = Invoke-RestMethod -Uri "https://lzx-mcp-hk.duckdns.org/healthz" -TimeoutSec 6
       } catch {
-        # Fallback 1: bypass system proxy via curl.exe direct --resolve to zgo-hk
-        $rawHealth = & curl.exe --noproxy "*" --resolve "lzx-mcp-hk.duckdns.org:443:38.175.199.237" -fsS --max-time 5 "https://lzx-mcp-hk.duckdns.org/healthz" 2>$null
+        # Fallback 1: explicit local Clash proxy via curl.exe
+        $rawHealth = & curl.exe -x "http://127.0.0.1:7897" -fsS --max-time 6 "https://lzx-mcp-hk.duckdns.org/healthz" 2>$null
         if ($LASTEXITCODE -eq 0 -and $rawHealth) {
           $h = $rawHealth | ConvertFrom-Json
-          $healthSource = "public HTTPS (direct IP)"
+          $healthSource = "public HTTPS (via 127.0.0.1:7897)"
         } else {
-          # Fallback 2: local gateway /healthz when local ISP/proxy hairpin blocks duckdns.org SNI
+          # Fallback 2: local gateway /healthz when public proxy is unreachable from LZX
           $h = Invoke-RestMethod -Uri "http://127.0.0.1:8765/healthz" -TimeoutSec 5
-          $healthSource = "local 127.0.0.1:8765 fallback (public SNI/proxy unreachable from LZX)"
+          $healthSource = "local 127.0.0.1:8765 fallback (public HTTPS unreachable from LZX)"
         }
       }
       $sw.Stop()
@@ -105,23 +105,35 @@ try {
       $issuerStr = $null
       $notAfter = $null
       try {
-        $tcp = [System.Net.Sockets.TcpClient]::new("lzx-mcp-hk.duckdns.org", 443)
-        $ssl = [System.Net.Security.SslStream]::new($tcp.GetStream(), $false)
+        # Primary: connect via local HTTP CONNECT proxy (127.0.0.1:7897) to inspect live TLS cert
+        $tcp = [System.Net.Sockets.TcpClient]::new("127.0.0.1", 7897)
+        $ns = $tcp.GetStream()
+        $ns.ReadTimeout = 5000
+        $ns.WriteTimeout = 5000
+        $connectReq = [System.Text.Encoding]::ASCII.GetBytes("CONNECT lzx-mcp-hk.duckdns.org:443 HTTP/1.1`r`nHost: lzx-mcp-hk.duckdns.org:443`r`n`r`n")
+        $ns.Write($connectReq, 0, $connectReq.Length)
+        $buf = New-Object byte[] 4096
+        $n = $ns.Read($buf, 0, $buf.Length)
+        $respText = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+        if ($respText -notmatch '^HTTP/1\.[01] 200') { throw "Proxy CONNECT failed: $($respText.Split("`r`n")[0])" }
+        $ssl = [System.Net.Security.SslStream]::new($ns, $false)
         $ssl.AuthenticateAsClient("lzx-mcp-hk.duckdns.org")
+        $tlsVia = "HTTPS via 127.0.0.1:7897"
       } catch {
         if ($ssl) { $ssl.Dispose(); $ssl = $null }
         if ($tcp) { $tcp.Dispose(); $tcp = $null }
         try {
-          # Fallback 1: direct connect to zgo-hk IP with SNI to bypass local proxy/Fake-IP
-          $tcp = [System.Net.Sockets.TcpClient]::new("38.175.199.237", 443)
+          # Fallback 1: direct TCP + SNI
+          $tcp = [System.Net.Sockets.TcpClient]::new("lzx-mcp-hk.duckdns.org", 443)
           $ssl = [System.Net.Security.SslStream]::new($tcp.GetStream(), $false)
           $ssl.AuthenticateAsClient("lzx-mcp-hk.duckdns.org")
-          $tlsVia = "direct IP + SNI"
+          $tlsVia = "direct"
         } catch {
           if ($ssl) { $ssl.Dispose(); $ssl = $null }
           if ($tcp) { $tcp.Dispose(); $tcp = $null }
-          # Fallback 2: query local Caddy cert on zgo-hk via SSH when ISP/proxy resets duckdns.org SNI
-          $sshOut = & ssh -o ConnectTimeout=5 -o BatchMode=yes zgo-hk "openssl s_client -servername lzx-mcp-hk.duckdns.org -connect 127.0.0.1:443 </dev/null 2>/dev/null | openssl x509 -noout -issuer -enddate" 2>$null
+          # Fallback 2: query local Nginx cert on vps-do via SSH ProxyCommand
+          $proxyOpt = "ProxyCommand=D:/projects/lzx-remote-mcp/gateway/.venv/Scripts/python.exe D:/projects/lzx-remote-mcp/scripts/ssh_http_proxy.py %h %p"
+          $sshOut = & ssh -o $proxyOpt -o ConnectTimeout=8 -o BatchMode=yes vps-do "openssl s_client -servername lzx-mcp-hk.duckdns.org -connect 24.199.121.61:443 </dev/null 2>/dev/null | openssl x509 -noout -issuer -enddate" 2>$null
           if ($LASTEXITCODE -eq 0 -and $sshOut) {
             foreach ($line in $sshOut) {
               if ($line -match '^issuer=(.+)$') { $issuerStr = $matches[1].Trim() }
@@ -130,7 +142,7 @@ try {
                 $notAfter = [datetime]::ParseExact($rawDate, "MMM d HH:mm:ss yyyy", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal)
               }
             }
-            $tlsVia = "zgo-hk SSH fallback"
+            $tlsVia = "vps-do SSH fallback"
           } else {
             throw
           }
@@ -154,7 +166,7 @@ try {
     $allProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
     $gwProcs = @($allProcs | Where-Object { $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -match '-m\s+gateway\.server' })
     $supProcs = @($allProcs | Where-Object { $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -match 'tunnel_supervisor\.pyw' })
-    $sshProcs = @($allProcs | Where-Object { $_.Name -ieq 'ssh.exe' -and $_.CommandLine -like '*127.0.0.1:18080:127.0.0.1:8765*' -and $_.CommandLine -like '*zgo-hk*' })
+    $sshProcs = @($allProcs | Where-Object { $_.Name -ieq 'ssh.exe' -and $_.CommandLine -like '*127.0.0.1:18080:127.0.0.1:8765*' -and ($_.CommandLine -like '*vps-do-mcp*' -or $_.CommandLine -like '*zgo-hk*') })
 
     $gwRoots = Get-RootInstances -Procs $gwProcs
     $supRoots = Get-RootInstances -Procs $supProcs

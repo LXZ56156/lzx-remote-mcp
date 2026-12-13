@@ -7,6 +7,7 @@ $logFile = Join-Path $logDir "tunnel.log"
 $ssh = (Get-Command ssh -ErrorAction SilentlyContinue)?.Source
 if (-not $ssh) { $ssh = "C:\Windows\System32\OpenSSH\ssh.exe" }
 
+$tunnelHost = if ($env:LZX_TUNNEL_HOST) { $env:LZX_TUNNEL_HOST } else { "vps-do-mcp" }
 $backoffSec = 2
 
 while ($true) {
@@ -15,7 +16,7 @@ while ($true) {
   }
   $startTime = Get-Date
   $ts = $startTime.ToString("yyyy-MM-dd HH:mm:ss")
-  "[$ts] Starting OpenSSH reverse tunnel -> zgo-hk (127.0.0.1:18080 -> 127.0.0.1:8765)" | Out-File -FilePath $logFile -Append -Encoding utf8
+  "[$ts] Starting OpenSSH tunnel -> $tunnelHost (-R 127.0.0.1:18080:127.0.0.1:8765 -L 127.0.0.1:18081:127.0.0.1:18081)" | Out-File -FilePath $logFile -Append -Encoding utf8
   & $ssh `
     -N -T `
     -o BatchMode=yes `
@@ -26,7 +27,8 @@ while ($true) {
     -o Compression=no `
     -o ConnectTimeout=10 `
     -R 127.0.0.1:18080:127.0.0.1:8765 `
-    zgo-hk *>> $logFile
+    -L 127.0.0.1:18081:127.0.0.1:18081 `
+    $tunnelHost *>> $logFile
   $ranSeconds = ((Get-Date) - $startTime).TotalSeconds
   if ($ranSeconds -ge 30) {
     $backoffSec = 2

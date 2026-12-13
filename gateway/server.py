@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
+import contextvars
 import ctypes
 from ctypes import wintypes
 import json
@@ -47,9 +48,11 @@ from starlette.responses import JSONResponse
 import uvicorn
 
 from .config import (
+    CONPTY_IDLE_TIMEOUT_SEC,
     IMAGE_UPLOAD_BASE_URL,
     LISTEN_HOST,
     LISTEN_PORT,
+    MCP_SESSION_IDLE_TIMEOUT_SEC,
     OAUTH_DB_FILE,
     PROJECT_ROOT,
     PUBLIC_BASE_URL,
@@ -332,27 +335,87 @@ def _summarize_args(arguments: Any) -> dict[str, Any]:
     return out
 
 
-def _result_is_logical_error(result: Any) -> bool:
+_REQUEST_TELEMETRY_CTX: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "lzx_request_telemetry", default=None
+)
+
+
+def _classify_request_source(headers_map: dict[str, str], peer_host: str = "") -> str:
+    explicit = headers_map.get("x-lzx-client", "").strip().lower()
+    if explicit:
+        return explicit[:24]
+    ua = headers_map.get("user-agent", "").lower()
+    xff = headers_map.get("x-forwarded-for", "").strip()
+    if "google" in ua:
+        return "gemini-web"
+    if "e2e" in ua:
+        return "e2e"
+    if xff:
+        return "web-other"
+    if peer_host in ("127.0.0.1", "::1", "localhost", ""):
+        return "local"
+    return "other"
+
+
+def _extract_tool_error(result: Any) -> tuple[bool, str, str]:
+    """Extract (is_error, error_kind, redacted_summary) from a ToolResult."""
     if not isinstance(result, ToolResult):
-        return False
-    if getattr(result, "is_error", False):
-        return True
+        return False, "", ""
+    is_err = bool(getattr(result, "is_error", False))
+    parsed: dict[str, Any] | None = None
     sc = getattr(result, "structured_content", None)
-    if isinstance(sc, dict) and sc.get("ok") is False:
-        return True
+    if isinstance(sc, dict):
+        parsed = sc
+        if sc.get("ok") is False:
+            is_err = True
+    raw_text_parts: list[str] = []
     blocks = getattr(result, "content", None) or []
     decoder = json.JSONDecoder()
     for blk in blocks:
         if getattr(blk, "type", "") == "text":
             txt = (getattr(blk, "text", "") or "").lstrip()
-            if txt.startswith("{") and ('"ok":false' in txt[:256] or '"ok": false' in txt[:256]):
+            if txt:
+                raw_text_parts.append(txt)
+            if parsed is None and txt.startswith("{") and ('"ok":false' in txt[:256] or '"ok": false' in txt[:256]):
                 try:
-                    parsed, _ = decoder.raw_decode(txt)
+                    cand, _ = decoder.raw_decode(txt)
                 except Exception:
-                    parsed = None
-                if isinstance(parsed, dict) and parsed.get("ok") is False:
-                    return True
-    return False
+                    cand = None
+                if isinstance(cand, dict) and cand.get("ok") is False:
+                    parsed = cand
+                    is_err = True
+    if not is_err:
+        return False, "", ""
+
+    kind = "logical_error"
+    msg = ""
+    if isinstance(parsed, dict):
+        if parsed.get("busy") is True:
+            kind = "busy"
+        elif parsed.get("timed_out") is True:
+            kind = "timed_out"
+        elif parsed.get("exited") is True:
+            kind = "exited"
+        elif parsed.get("interrupted") is True:
+            kind = "interrupted"
+        elif isinstance(parsed.get("exit_code"), int) and parsed.get("exit_code") != 0:
+            kind = f"exit_{parsed.get('exit_code')}"
+        raw_msg = parsed.get("error") or parsed.get("hint") or parsed.get("output") or ""
+        if isinstance(raw_msg, str):
+            msg = raw_msg.strip()
+    if not msg and raw_text_parts:
+        msg = raw_text_parts[0].strip()
+    if msg:
+        msg, _ = redact_secrets_text(msg)
+        msg = re.sub(r"\s+", " ", msg)
+        if len(msg) > 240:
+            msg = msg[:237] + "..."
+    return True, kind, msg
+
+
+def _result_is_logical_error(result: Any) -> bool:
+    is_err, _, _ = _extract_tool_error(result)
+    return is_err
 
 
 class _OriginGuardASGI:
@@ -425,9 +488,150 @@ def _create_audit_logger() -> logging.Logger:
     return audit_log
 
 
+def _create_error_logger() -> logging.Logger:
+    err_log = logging.getLogger("lzx-remote-mcp.errors")
+    err_log.setLevel(logging.INFO)
+    err_log.propagate = False
+    if not err_log.handlers:
+        try:
+            logs_dir = PROJECT_ROOT / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            eh = RotatingFileHandler(
+                logs_dir / "errors.jsonl",
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )
+            eh.setFormatter(logging.Formatter("%(message)s"))
+            err_log.addHandler(eh)
+        except Exception as exc:
+            log.warning("Failed to initialize errors.jsonl logger: %s", exc)
+    return err_log
+
+
+class _ErrorTelemetryASGI:
+    """Outermost ASGI wrapper that tags request source/session via ContextVar and captures
+    HTTP >=400 responses (e.g. 404 Session not found), POST /mcp client cancellations, and unhandled exceptions."""
+
+    def __init__(self, app: Any, *, on_error: Any) -> None:
+        self._app = app
+        self._on_error = on_error
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        method = str(scope.get("method") or "GET").upper()
+        path = str(scope.get("path") or "/")
+        raw_headers = scope.get("headers") or []
+        headers_map: dict[str, str] = {}
+        for k, v in raw_headers:
+            ks = k.decode("latin-1", errors="ignore").lower()
+            if ks in ("user-agent", "x-forwarded-for", "mcp-session-id", "x-lzx-client"):
+                headers_map[ks] = v.decode("latin-1", errors="ignore")
+        client_info = scope.get("client")
+        peer_host = str(client_info[0]) if isinstance(client_info, (list, tuple)) and client_info else ""
+        source = _classify_request_source(headers_map, peer_host=peer_host)
+        sid = headers_map.get("mcp-session-id", "").strip()[:8]
+
+        tok = _REQUEST_TELEMETRY_CTX.set({"source": source, "sid": sid, "method": method, "path": path})
+        t0 = time.perf_counter()
+        status_code = 0
+        err_body_chunks: list[bytes] = []
+        err_body_len = 0
+
+        async def _wrapped_send(message: dict[str, Any]) -> None:
+            nonlocal status_code, err_body_len
+            msg_type = message.get("type")
+            if msg_type == "http.response.start":
+                status_code = int(message.get("status", 0))
+            elif msg_type == "http.response.body" and status_code >= 400 and err_body_len < 512:
+                chunk = message.get("body") or b""
+                if chunk:
+                    take = chunk[: 512 - err_body_len]
+                    err_body_chunks.append(take)
+                    err_body_len += len(take)
+            await send(message)
+
+        try:
+            await self._app(scope, receive, _wrapped_send)
+            if status_code >= 400:
+                elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+                raw_err = b"".join(err_body_chunks).decode("utf-8", errors="replace").strip()
+                if raw_err:
+                    raw_err, _ = redact_secrets_text(raw_err)
+                    raw_err = re.sub(r"\s+", " ", raw_err)[:240]
+                if status_code == 404 and path.startswith("/mcp"):
+                    kind = "session_not_found"
+                elif status_code == 401:
+                    kind = "unauthorized"
+                elif status_code == 429:
+                    kind = "rate_limited"
+                elif status_code >= 500:
+                    kind = f"http_{status_code}"
+                else:
+                    kind = f"http_{status_code}"
+                self._on_error(
+                    {
+                        "ts": round(time.time(), 1),
+                        "ts_iso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "layer": "http",
+                        "source": source,
+                        "sid": sid,
+                        "method": method,
+                        "path": path,
+                        "status": status_code,
+                        "error_kind": kind,
+                        "error": raw_err,
+                        "elapsed_ms": elapsed_ms,
+                    }
+                )
+        except asyncio.CancelledError:
+            # Capture aborted POST /mcp tool calls (client timeout/disconnect); ignore routine GET SSE rotation.
+            if method == "POST" and path.startswith("/mcp"):
+                elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+                self._on_error(
+                    {
+                        "ts": round(time.time(), 1),
+                        "ts_iso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "layer": "cancel",
+                        "source": source,
+                        "sid": sid,
+                        "method": method,
+                        "path": path,
+                        "error_kind": "client_cancelled",
+                        "error": "Client closed or cancelled POST /mcp before response completed",
+                        "elapsed_ms": elapsed_ms,
+                    }
+                )
+            raise
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+            err_msg, _ = redact_secrets_text(f"{type(exc).__name__}: {exc}")
+            self._on_error(
+                {
+                    "ts": round(time.time(), 1),
+                    "ts_iso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "layer": "http",
+                    "source": source,
+                    "sid": sid,
+                    "method": method,
+                    "path": path,
+                    "status": 500,
+                    "error_kind": "unhandled_exception",
+                    "error": err_msg[:240],
+                    "elapsed_ms": elapsed_ms,
+                }
+            )
+            raise
+        finally:
+            _REQUEST_TELEMETRY_CTX.reset(tok)
+
+
 class _GatewayActivityMiddleware(Middleware):
     """Tracks gateway-wide tool activity, accurate logical/exception error rates,
-    per-tool latency stats, a bounded 100-entry recent call ring buffer, and optional audit.jsonl persistence."""
+    per-tool latency stats, a bounded 100-entry recent call ring buffer, and optional audit/error jsonl persistence."""
 
     def __init__(
         self,
@@ -438,6 +642,7 @@ class _GatewayActivityMiddleware(Middleware):
         error_counter: list[int],
         recent_calls: deque[dict[str, Any]],
         audit_logger: logging.Logger | None = None,
+        on_error: Any | None = None,
     ) -> None:
         self._on_activity = on_activity
         self._tool_counts = tool_counts
@@ -446,6 +651,7 @@ class _GatewayActivityMiddleware(Middleware):
         self._error_counter = error_counter
         self._recent_calls = recent_calls
         self._audit_logger = audit_logger
+        self._on_error = on_error
 
     def _record_latency(self, name: str, elapsed_ms: float) -> None:
         stat = self._tool_latency.get(name)
@@ -460,37 +666,77 @@ class _GatewayActivityMiddleware(Middleware):
     async def on_call_tool(self, context: MiddlewareContext, call_next):
         self._on_activity()
         name = str(getattr(context.message, "name", "") or "unknown")
-        args_preview = _summarize_args(getattr(context.message, "arguments", None))
+        raw_args = getattr(context.message, "arguments", None)
+        args_preview = _summarize_args(raw_args)
+        subtool = ""
+        if name == "call_subtool" and isinstance(raw_args, dict):
+            subtool = str(raw_args.get("tool_name") or "").strip()
+        req_meta = _REQUEST_TELEMETRY_CTX.get() or {}
+        source = req_meta.get("source", "local")
+        sid = req_meta.get("sid", "")
+
         self._tool_counts[name] = self._tool_counts.get(name, 0) + 1
         t0 = time.perf_counter()
         ok = True
+        err_kind = ""
+        err_msg = ""
         try:
             result = await call_next(context)
-            if _result_is_logical_error(result):
+            is_err, err_kind, err_msg = _extract_tool_error(result)
+            if is_err:
                 ok = False
                 self._error_counter[0] += 1
                 self._tool_error_counts[name] = self._tool_error_counts.get(name, 0) + 1
             return result
-        except Exception:
+        except Exception as exc:
             ok = False
+            err_kind = f"exception:{type(exc).__name__}"
+            err_msg, _ = redact_secrets_text(f"{type(exc).__name__}: {exc}")
+            err_msg = err_msg[:240]
             self._error_counter[0] += 1
             self._tool_error_counts[name] = self._tool_error_counts.get(name, 0) + 1
             raise
         finally:
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
             self._record_latency(name, elapsed_ms)
-            entry = {
-                "ts": round(time.time(), 1),
-                "ts_iso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ts_now = round(time.time(), 1)
+            ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            entry: dict[str, Any] = {
+                "ts": ts_now,
+                "ts_iso": ts_iso,
                 "tool": name,
                 "ok": ok,
                 "elapsed_ms": elapsed_ms,
+                "source": source,
                 "args": args_preview,
             }
+            if sid:
+                entry["sid"] = sid
+            if not ok and err_kind:
+                entry["error_kind"] = err_kind
             self._recent_calls.append(entry)
             if self._audit_logger is not None:
                 try:
                     self._audit_logger.info(json.dumps(entry, ensure_ascii=False))
+                except Exception:
+                    pass
+            if not ok and self._on_error is not None:
+                err_entry: dict[str, Any] = {
+                    "ts": ts_now,
+                    "ts_iso": ts_iso,
+                    "layer": "tool",
+                    "source": source,
+                    "sid": sid,
+                    "tool": name,
+                    "error_kind": err_kind or "logical_error",
+                    "error": err_msg,
+                    "elapsed_ms": elapsed_ms,
+                    "args": args_preview,
+                }
+                if subtool:
+                    err_entry["subtool"] = subtool
+                try:
+                    self._on_error(err_entry)
                 except Exception:
                     pass
 
@@ -509,7 +755,7 @@ def build_gateway() -> FastMCP:
         upload_base_url=IMAGE_UPLOAD_BASE_URL,
         upload_token=secrets.img_upload_token,
     )
-    shell_pool = ConPTYShellPool()
+    shell_pool = ConPTYShellPool(idle_timeout_sec=CONPTY_IDLE_TIMEOUT_SEC)
 
     serena_manager: LazySerenaManager | None = None
     serena_spec = find_serena_cmd()
@@ -537,6 +783,19 @@ def build_gateway() -> FastMCP:
     tool_latency_stats: dict[str, dict[str, float]] = {}
     tool_error_counter: list[int] = [0]
     recent_tool_calls: deque[dict[str, Any]] = deque(maxlen=100)
+    recent_errors: deque[dict[str, Any]] = deque(maxlen=100)
+    web_error_counter: list[int] = [0]
+    error_logger = _create_error_logger()
+
+    def _record_error_event(entry: dict[str, Any]) -> None:
+        recent_errors.append(entry)
+        if entry.get("source") in ("gemini-web", "web-other"):
+            web_error_counter[0] += 1
+        try:
+            error_logger.info(json.dumps(entry, ensure_ascii=False))
+        except Exception:
+            pass
+
     subsystems_warmup_task: asyncio.Task[None] | None = None
     cua_keepalive_task: asyncio.Task[None] | None = None
     cua_rewarm_task: asyncio.Task[None] | None = None
@@ -676,6 +935,7 @@ def build_gateway() -> FastMCP:
                 tool_error_counter,
                 recent_tool_calls,
                 audit_logger=_create_audit_logger(),
+                on_error=_record_error_event,
             ),
             ImageOptimizationMiddleware(image_pipeline),
         ],
@@ -1064,10 +1324,15 @@ def build_gateway() -> FastMCP:
                         authed_bearer = (await oauth_provider.load_access_token(tok)) is not None
             if is_local_direct or authed_bearer:
                 payload["recent_calls"] = list(recent_tool_calls)[-50:]
+                payload["errors_total_web"] = web_error_counter[0]
+                payload["recent_web_errors"] = [
+                    e for e in recent_errors if e.get("source") in ("gemini-web", "web-other")
+                ][-20:]
             else:
                 payload["detail_restricted"] = True
         return JSONResponse(payload)
 
+    mcp._lzx_record_error = _record_error_event  # type: ignore[attr-defined]
     return mcp
 
 
@@ -1079,17 +1344,20 @@ def main() -> None:
     _configure_logging()
     bind_current_process_to_kill_on_close_job(logger=log)
     mcp = build_gateway()
-    app = mcp.http_app(
+    raw_app = mcp.http_app(
         path="/mcp",
         transport="streamable-http",
         stateless_http=False,
-        session_idle_timeout=1800.0,
+        session_idle_timeout=MCP_SESSION_IDLE_TIMEOUT_SEC,
     )
+    app = _ErrorTelemetryASGI(raw_app, on_error=getattr(mcp, "_lzx_record_error"))
     log.info(
-        "Starting LZX Remote MCP Gateway on http://%s:%d/mcp (public: %s/mcp, stateful session_idle_timeout=1800s, keepalive=%ds)",
+        "Starting LZX Remote MCP Gateway on http://%s:%d/mcp (public: %s/mcp, stateful session_idle_timeout=%ds, conpty_idle=%ds, keepalive=%ds)",
         LISTEN_HOST,
         LISTEN_PORT,
         PUBLIC_BASE_URL,
+        int(MCP_SESSION_IDLE_TIMEOUT_SEC),
+        int(CONPTY_IDLE_TIMEOUT_SEC),
         UVICORN_KEEP_ALIVE_SEC,
     )
     uvicorn.run(

@@ -9,14 +9,14 @@
   - `docs/ARCHITECTURE_V2.md`：当前生产落地架构文档（V11 生产版，与 Google Doc《LZX 自托管最强 Remote MCP 架构与部署方案》同步）。
   - `docs/BENCHMARKS_2026-12-12.md`：LZX 本机、三台 VPS、真实图片压缩与最新 V11 生产全链路实测基线。
   - `docs/DEPLOYMENT_RUNBOOK.md`：`zgo-hk` 与 LZX 分步部署、无窗口守护与主动看门狗、验收与回滚操作手册。
-  - `docs/MIGRATION_VPS_DO_PLAN.md`：`zgo-hk` 到期替代方案（`v6vps` vs `vps-do` 实测对比与 `vps-do` 灰度迁移手册，待执行）。
+  - `docs/MIGRATION_VPS_DO_PLAN.md`：`zgo-hk` → `vps-do` 边缘节点迁移方案、实测对比与生产切流验收实录（已完成）。
   - `docs/PROGRESS.md`：当前运行态总览、里程碑进度与历次全量验收记录。
   - `docs/archive/OPTIMIZATION_ROADMAP_V3.md` ～ `V8.md`：历史 V3–V8 深度审计与优化路线图归档（均已闭环）。
   - `configs/`：服务端与客户端配置模板（不含明文密钥）。
 
 ## 2. 不可违背的架构红线（Hard Constraints）
 
-1. **零成本独享域名策略**：不买付费域名；主力入口使用 `zgo-hk` (`38.175.199.237`) + DuckDNS 免费二级域名 `https://lzx-mcp-hk.duckdns.org/mcp`（PSL 独享 Let's Encrypt 限额，满足 Gemini 网页端强制 FQDN 表单校验，Caddy 自动签发 90 天 ECDSA P-256 证书）；本机图床上传仍直连 `https://38.175.199.237/_img_upload/` 绕开本机代理回环。严禁改用易撞限额的 `sslip.io` / `nip.io` 或晚高峰抖动的 Cloudflare Tunnel 作为主力。
+1. **零成本独享域名策略**：不买付费域名；主力入口使用 `vps-do` (`24.199.121.61`) + DuckDNS 免费二级域名 `https://lzx-mcp-hk.duckdns.org/mcp`（PSL 独享 Let's Encrypt 限额，满足 Gemini 网页端强制 FQDN 表单校验，Nginx TCP 443 HTTP/2 + Certbot 自动签发/续签 90 天 ECDSA P-256 证书）；本机图床上传经 OpenSSH 正向转发 `-L 127.0.0.1:18081:127.0.0.1:18081` 走 `http://127.0.0.1:18081/_img_upload/` 绕开公网直连与代理回环。严禁改用易撞限额的 `sslip.io` / `nip.io` 或晚高峰抖动的 Cloudflare Tunnel 作为主力。
 2. **零编译原则**：不在 LZX 安装 Cargo / Rustup / Go / MSVC Build Tools；所有 Rust/Go 组件（`rathole`、Rust 文件 MCP 等）一律使用官方预编译 Windows x64 二进制；Python 组件使用本机已有 `uv 0.10.9` + `Python 3.13.12`。
 3. **复用本地已有王牌组件**：
    - 桌面操控直接复用本地 `codex-cua`（`@jellyfish-p/codex-computer-use-mcp`，底层 `@oai/sky`），不另装 `windows-mcp-server` / `Windows-MCP`。

@@ -5,6 +5,7 @@ import base64
 import io
 import secrets
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -110,6 +111,47 @@ class ImagePipeline:
             return None, elapsed_ms
         except Exception:
             return None, round((time.perf_counter() - t0) * 1000, 1)
+
+    async def upload_media_file(
+        self,
+        file_path: Path | str,
+        ext: str,
+        content_type: str,
+    ) -> tuple[str | None, float, str | None]:
+        p = Path(file_path)
+        size = p.stat().st_size
+        norm_ext = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+        name = f"{secrets.token_urlsafe(12).replace('-', '_').replace('~', '_')}{norm_ext}"
+        url = f"{self.upload_base_url}/_img_upload/{name}"
+        timeout_sec = max(30.0, min(120.0, 15.0 + (size / (1024 * 1024)) * 4.0))
+
+        async def _iter_file(chunk_size: int = 65536):
+            with p.open("rb") as fh:
+                while True:
+                    chunk = await asyncio.to_thread(fh.read, chunk_size)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        t0 = time.perf_counter()
+        try:
+            resp = await self._client.put(
+                url,
+                content=_iter_file(),
+                headers={
+                    "Authorization": f"Bearer {self.upload_token}",
+                    "Content-Type": content_type,
+                    "Content-Length": str(size),
+                },
+                timeout=httpx.Timeout(timeout_sec, connect=8.0),
+            )
+            elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data.get("url") or f"{self.public_base_url}/i/{name}", elapsed_ms, None
+            return None, elapsed_ms, f"HTTP {resp.status_code}: {resp.text[:200]}"
+        except Exception as exc:
+            return None, round((time.perf_counter() - t0) * 1000, 1), str(exc)
 
     async def _finalize_webp(
         self,

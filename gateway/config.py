@@ -15,10 +15,13 @@ BROWSER_ALLOWLIST_FILE = CONFIGS_DIR / "codex-browser-allowlist.json"
 SERENA_TOOLS_CACHE_FILE = CONFIGS_DIR / "serena-tools-cache.json"
 
 PUBLIC_BASE_URL = os.environ.get("LZX_MCP_PUBLIC_URL", "https://lzx-mcp-hk.duckdns.org").rstrip("/")
-IMAGE_UPLOAD_BASE_URL = os.environ.get("LZX_IMG_UPLOAD_URL", "https://38.175.199.237").rstrip("/")
+IMAGE_UPLOAD_BASE_URL = os.environ.get("LZX_IMG_UPLOAD_URL", "http://127.0.0.1:18081").rstrip("/")
 LISTEN_HOST = os.environ.get("LZX_MCP_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("LZX_MCP_PORT", "8765"))
 SERENA_IDLE_TIMEOUT_SEC = float(os.environ.get("LZX_SERENA_IDLE_SEC", "900"))
+MCP_SESSION_IDLE_TIMEOUT_SEC = float(os.environ.get("LZX_MCP_SESSION_IDLE_SEC", "28800"))
+CONPTY_IDLE_TIMEOUT_SEC = float(os.environ.get("LZX_CONPTY_IDLE_SEC", "1800"))
+SHELL_MAX_TIMEOUT_SEC = float(os.environ.get("LZX_SHELL_MAX_TIMEOUT_SEC", "25"))
 
 
 @dataclass(frozen=True)

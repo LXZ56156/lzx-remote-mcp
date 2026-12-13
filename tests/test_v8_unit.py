@@ -1250,6 +1250,399 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             asyncio.run(pipe.aclose())
             pool.close_all()
 
+    def test_v14_long_running_session_protection_and_detach(self) -> None:
+        import sys
+        import time
+
+        from fastmcp import FastMCP
+        from gateway.config import MCP_SESSION_IDLE_TIMEOUT_SEC
+        from gateway.core_tools import register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.shell_pool import ConPTYShellPool, PersistentConPTYSession
+        from gateway.win_job import create_kill_on_close_job
+
+        # 1. Default MCP Streamable HTTP session idle timeout must be >= 8h (28800s)
+        self.assertGreaterEqual(MCP_SESSION_IDLE_TIMEOUT_SEC, 28800.0)
+
+        # 2. Active foreground command in ConPTY MUST NOT be reclaimed by idle reaper
+        class _FakeProc:
+            def __init__(self, alive: bool = True) -> None:
+                self._alive = alive
+                self.closed = False
+
+            def isalive(self) -> bool:
+                return self._alive
+
+            def close(self, force: bool = True) -> None:
+                self.closed = True
+                self._alive = False
+
+        pool = ConPTYShellPool(idle_timeout_sec=60.0)
+        busy_proc = _FakeProc(alive=True)
+        idle_proc = _FakeProc(alive=True)
+        busy_sess = PersistentConPTYSession(
+            name="colab",
+            cwd=".",
+            proc=busy_proc,
+            last_used=time.time() - 3600.0,
+            active_token="tok_running",
+        )
+        idle_sess = PersistentConPTYSession(
+            name="old_idle",
+            cwd=".",
+            proc=idle_proc,
+            last_used=time.time() - 3600.0,
+            active_token=None,
+        )
+        pool._sessions["colab"] = busy_sess
+        pool._sessions["old_idle"] = idle_sess
+
+        st_before = pool.status()
+        self.assertEqual(st_before["busy_sessions"], ["colab"])
+        reclaimed = pool.reclaim_idle_sessions()
+        self.assertEqual(reclaimed, 1)
+        self.assertIn("colab", pool._sessions)
+        self.assertFalse(busy_proc.closed)
+        self.assertNotIn("old_idle", pool._sessions)
+        self.assertTrue(idle_proc.closed)
+
+        # Once active command finishes, stale idle session IS reclaimed
+        busy_sess.clear_active()
+        reclaimed2 = pool.reclaim_idle_sessions()
+        self.assertEqual(reclaimed2, 1)
+        self.assertNotIn("colab", pool._sessions)
+        self.assertTrue(busy_proc.closed)
+
+        # 3. Job Object with BREAKAWAY_OK creates cleanly on Windows
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            job_h = create_kill_on_close_job(allow_breakaway=True)
+            self.assertIsNotNone(job_h)
+            ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(wintypes.HANDLE(job_h))
+
+        # 4. shell_run(detach=True) spawns independent process, writes log, and validates errors
+        mcp = FastMCP("ut-v14-detach")
+        pipe = ImagePipeline(public_base_url="https://example.test", upload_token="tok")
+
+        async def _run_detach() -> None:
+            register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+            shell_tool = await mcp.get_tool("shell_run")
+            fn = shell_tool.fn
+
+            r_empty = await fn(command="   ", detach=True)
+            self.assertFalse(r_empty["ok"])
+            self.assertTrue(r_empty["detached"])
+
+            r_bad_cwd = await fn(command="Write-Output hi", cwd=str(Path(tempfile.gettempdir()) / "lzx_nonexistent_dir_xyz"), detach=True)
+            self.assertFalse(r_bad_cwd["ok"])
+
+            with tempfile.TemporaryDirectory() as td:
+                log_file = Path(td) / "detached_test.log"
+                r_ok = await fn(
+                    command="Write-Output 'DETACHED_OK_V14'",
+                    cwd=td,
+                    detach=True,
+                    log_path=str(log_file),
+                )
+                self.assertTrue(r_ok["ok"], r_ok)
+                self.assertTrue(r_ok["detached"])
+                self.assertIsInstance(r_ok["pid"], int)
+                self.assertEqual(Path(r_ok["log_path"]), log_file)
+
+                deadline = time.perf_counter() + 8.0
+                content = ""
+                while time.perf_counter() < deadline:
+                    if log_file.exists():
+                        content = log_file.read_text(encoding="utf-8", errors="replace")
+                        if "DETACHED_OK_V14" in content:
+                            break
+                    await asyncio.sleep(0.1)
+                self.assertIn("DETACHED_OK_V14", content)
+                # Wait briefly for detached pwsh to exit and release log_file handle on Windows
+                end_wait = time.perf_counter() + 5.0
+                while time.perf_counter() < end_wait:
+                    try:
+                        log_file.unlink()
+                        break
+                    except PermissionError:
+                        await asyncio.sleep(0.1)
+
+        try:
+            asyncio.run(_run_detach())
+        finally:
+            asyncio.run(pipe.aclose())
+            pool.close_all()
+
+    def test_v15_concurrent_busy_fastfail_tail_scan_and_timeout_cap(self) -> None:
+        import re
+        import time
+        from gateway.config import SHELL_MAX_TIMEOUT_SEC
+        from gateway.shell_pool import ConPTYShellPool, PersistentConPTYSession, _search_end_marker
+
+        # 1. Default max timeout cap is <= 25s
+        self.assertLessEqual(SHELL_MAX_TIMEOUT_SEC, 25.0)
+        self.assertGreaterEqual(SHELL_MAX_TIMEOUT_SEC, 15.0)
+
+        # 2. Tail-window end marker search matches accurately on >1MB output with exact index
+        token = "abcdef123456"
+        end_re = re.compile(
+            rf"{re.escape(f'__LZX_END_{token}__')}:(-?\d*):(\d+):(.*?):{re.escape(f'__LZX_EOL_{token}__')}",
+            re.DOTALL,
+        )
+        prefix = "X" * (1024 * 1024)
+        sentinel = f"__LZX_END_{token}__:0:42:D:\\projects\\lzx-remote-mcp:__LZX_EOL_{token}__\n"
+        big_text = prefix + sentinel
+        t_scan = time.perf_counter()
+        m = _search_end_marker(big_text, end_re)
+        scan_ms = (time.perf_counter() - t_scan) * 1000
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertEqual(m.start(), len(prefix))
+        self.assertEqual(m.group(1), "0")
+        self.assertEqual(m.group(3), "D:\\projects\\lzx-remote-mcp")
+        self.assertLess(scan_ms, 50.0)
+
+        # 3. Cross-session get_or_create initializes in parallel (per-session init lock)
+        class _DummyProc:
+            def isalive(self) -> bool:
+                return True
+            def close(self, force: bool = False) -> None:
+                return None
+
+        async def _test_parallel_init() -> None:
+            pool_init = ConPTYShellPool(idle_timeout_sec=60.0)
+            async def _fake_spawn(name: str, cwd: str | None = None) -> PersistentConPTYSession:
+                await asyncio.sleep(0.35)
+                s = PersistentConPTYSession(name=name, cwd=cwd or ".", proc=_DummyProc())  # type: ignore[arg-type]
+                pool_init._sessions[name] = s
+                return s
+            pool_init._spawn_async = _fake_spawn  # type: ignore[method-assign]
+            t0 = time.perf_counter()
+            s1, s2 = await asyncio.gather(
+                pool_init.get_or_create("par_a"),
+                pool_init.get_or_create("par_b"),
+            )
+            elapsed = time.perf_counter() - t0
+            self.assertIsNot(s1, s2)
+            self.assertLess(elapsed, 0.62, f"Expected parallel spawn <0.62s, got {elapsed:.2f}s")
+            pool_init.close_all()
+
+        asyncio.run(_test_parallel_init())
+
+        # 4. Concurrent shell_run on same busy session fails fast with busy=True instead of blocking
+        pool = ConPTYShellPool(idle_timeout_sec=60.0, max_timeout_sec=5.0)
+        async def _test_busy_and_cap() -> None:
+            # Pre-warm session so lock contention happens on actual command execution
+            r0 = await pool.run("Write-Output 'warm'", session="ut_v15_busy", timeout_sec=10.0)
+            self.assertTrue(r0["ok"], r0)
+
+            t1 = asyncio.create_task(
+                pool.run("Start-Sleep -Seconds 3; Write-Output 'first_done'", session="ut_v15_busy", timeout_sec=10.0)
+            )
+            await asyncio.sleep(0.15)
+            t_busy_start = time.perf_counter()
+            r_busy = await pool.run("Write-Output 'second_blocked'", session="ut_v15_busy", timeout_sec=10.0)
+            busy_elapsed = time.perf_counter() - t_busy_start
+
+            self.assertFalse(r_busy["ok"], r_busy)
+            self.assertTrue(r_busy.get("busy"), r_busy)
+            self.assertTrue(r_busy.get("still_running"), r_busy)
+            self.assertLess(busy_elapsed, 1.2, f"Concurrent busy fast-fail took too long: {busy_elapsed:.2f}s")
+
+            r_first = await t1
+            self.assertTrue(r_first["ok"], r_first)
+            self.assertIn("first_done", r_first["output"])
+
+            # Verify max_timeout_sec cap (requesting 60s on a pool capped at 5s times out around 5s)
+            t_cap = time.perf_counter()
+            r_cap = await pool.run("Start-Sleep -Seconds 10", session="ut_v15_cap", timeout_sec=60.0)
+            cap_elapsed = time.perf_counter() - t_cap
+            self.assertFalse(r_cap["ok"], r_cap)
+            self.assertTrue(r_cap.get("timed_out"), r_cap)
+            self.assertLess(cap_elapsed, 9.0, f"Expected timeout cap around 5s, got {cap_elapsed:.2f}s")
+            await pool.run("", session="ut_v15_cap", close=True)
+            await pool.run("", session="ut_v15_busy", close=True)
+
+        try:
+            asyncio.run(_test_busy_and_cap())
+        finally:
+            pool.close_all()
+
+    def test_v16_error_telemetry_asgi_tool_errors_and_report(self) -> None:
+        from collections import deque
+        import importlib.util
+        import time
+        from types import SimpleNamespace
+        from fastmcp.tools import ToolResult
+        from mcp.types import TextContent
+        from gateway.server import (
+            _ErrorTelemetryASGI,
+            _GatewayActivityMiddleware,
+            _classify_request_source,
+            _extract_tool_error,
+        )
+
+        # 1. Source classification
+        self.assertEqual(_classify_request_source({"user-agent": "Google"}, "127.0.0.1"), "gemini-web")
+        self.assertEqual(_classify_request_source({"user-agent": "curl/8.0", "x-forwarded-for": "1.2.3.4"}, "127.0.0.1"), "web-other")
+        self.assertEqual(_classify_request_source({"user-agent": "python-httpx/0.28"}, "127.0.0.1"), "local")
+        self.assertEqual(_classify_request_source({"x-lzx-client": "e2e"}, "127.0.0.1"), "e2e")
+
+        # 2. _extract_tool_error classifies busy / timed_out / redacts tokens
+        r_busy = ToolResult(
+            content=[TextContent(type="text", text=json.dumps({"ok": False, "busy": True, "error": "Session busy ghp_1234567890abcdef1234567890abcdef1234"}))]
+        )
+        is_err, kind, msg = _extract_tool_error(r_busy)
+        self.assertTrue(is_err)
+        self.assertEqual(kind, "busy")
+        self.assertNotIn("ghp_1234567890", msg)
+
+        # 3. _ErrorTelemetryASGI captures 404, POST cancel (not GET cancel), and propagates context to tool middleware
+        captured: list[dict] = []
+
+        async def _run_asgi() -> None:
+            async def _app_404(scope, receive, send):
+                await send({"type": "http.response.start", "status": 404, "headers": []})
+                await send({"type": "http.response.body", "body": b"Session not found"})
+
+            wrapped_404 = _ErrorTelemetryASGI(_app_404, on_error=captured.append)
+            sent_msgs: list[dict] = []
+            async def _send(m):
+                sent_msgs.append(m)
+            async def _recv():
+                return {"type": "http.request", "body": b""}
+
+            await wrapped_404(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/mcp",
+                    "client": ("127.0.0.1", 12345),
+                    "headers": [
+                        (b"user-agent", b"Google"),
+                        (b"mcp-session-id", b"abcd1234efgh5678"),
+                    ],
+                },
+                _recv,
+                _send,
+            )
+
+            # POST /mcp CancelledError -> recorded
+            async def _app_cancel(scope, receive, send):
+                raise asyncio.CancelledError()
+
+            wrapped_cancel = _ErrorTelemetryASGI(_app_cancel, on_error=captured.append)
+            with self.assertRaises(asyncio.CancelledError):
+                await wrapped_cancel(
+                    {
+                        "type": "http",
+                        "method": "POST",
+                        "path": "/mcp",
+                        "client": ("127.0.0.1", 12345),
+                        "headers": [(b"user-agent", b"Google"), (b"mcp-session-id", b"deadbeef0000")],
+                    },
+                    _recv,
+                    _send,
+                )
+            # GET /mcp CancelledError -> ignored (routine SSE rotation)
+            with self.assertRaises(asyncio.CancelledError):
+                await wrapped_cancel(
+                    {
+                        "type": "http",
+                        "method": "GET",
+                        "path": "/mcp",
+                        "client": ("127.0.0.1", 12345),
+                        "headers": [(b"user-agent", b"Google"), (b"mcp-session-id", b"deadbeef0000")],
+                    },
+                    _recv,
+                    _send,
+                )
+
+            # Tool middleware inside ASGI inherits source='gemini-web' & sid='11223344'
+            mw = _GatewayActivityMiddleware(
+                on_activity=lambda: None,
+                tool_counts={},
+                tool_error_counts={},
+                tool_latency={},
+                error_counter=[0],
+                recent_calls=deque(maxlen=10),
+                audit_logger=None,
+                on_error=captured.append,
+            )
+            async def _app_tool(scope, receive, send):
+                ctx = SimpleNamespace(
+                    message=SimpleNamespace(name="shell_run", arguments={"command": "rg foo", "session": "default"})
+                )
+                async def _next(_c):
+                    return r_busy
+                await mw.on_call_tool(ctx, _next)
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": b"ok"})
+
+            wrapped_tool = _ErrorTelemetryASGI(_app_tool, on_error=captured.append)
+            await wrapped_tool(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/mcp",
+                    "client": ("127.0.0.1", 12345),
+                    "headers": [(b"user-agent", b"Google"), (b"mcp-session-id", b"112233445566")],
+                },
+                _recv,
+                _send,
+            )
+
+        asyncio.run(_run_asgi())
+        self.assertEqual(len(captured), 3, captured)
+        self.assertEqual(captured[0]["layer"], "http")
+        self.assertEqual(captured[0]["error_kind"], "session_not_found")
+        self.assertEqual(captured[0]["source"], "gemini-web")
+        self.assertEqual(captured[0]["sid"], "abcd1234")
+        self.assertEqual(captured[1]["layer"], "cancel")
+        self.assertEqual(captured[1]["error_kind"], "client_cancelled")
+        self.assertEqual(captured[2]["layer"], "tool")
+        self.assertEqual(captured[2]["error_kind"], "busy")
+        self.assertEqual(captured[2]["source"], "gemini-web")
+        self.assertEqual(captured[2]["sid"], "11223344")
+
+        # 4. scripts/error_report.py filters web-only vs all and summarizes accurately
+        spec = importlib.util.spec_from_file_location(
+            "error_report_mod",
+            Path(__file__).resolve().parent.parent / "scripts" / "error_report.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            err_file = Path(td) / "errors.jsonl"
+            now = time.time()
+            local_noise = {
+                "ts": now,
+                "ts_iso": "2026-12-13T04:00:00Z",
+                "layer": "tool",
+                "source": "local",
+                "sid": "e2e00001",
+                "tool": "read_file",
+                "error_kind": "logical_error",
+                "error": "binary file",
+                "elapsed_ms": 5.0,
+            }
+            lines = [json.dumps(e, ensure_ascii=False) for e in [*captured, local_noise]]
+            err_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            web_events = mod.load_error_events(err_file, hours=24.0, web_only=True, now_ts=now + 10)
+            self.assertEqual(len(web_events), 3)
+            summary = mod.build_summary(web_events, recent=5)
+            self.assertEqual(summary["total"], 3)
+            self.assertEqual(summary["session_not_found_total"], 1)
+            self.assertEqual(summary["client_cancelled_total"], 1)
+            report_txt = mod.format_report(summary, hours=24.0, web_only=True)
+            self.assertIn("session_not_found", report_txt)
+            self.assertIn("busy @ shell_run", report_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

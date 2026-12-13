@@ -9,6 +9,7 @@ from typing import Any
 
 log = logging.getLogger("lzx-win-job")
 
+JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JobObjectExtendedLimitInformation = 9
 
@@ -53,8 +54,12 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
-def create_kill_on_close_job(logger: logging.Logger | None = None) -> int | None:
-    """Create a Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE."""
+def create_kill_on_close_job(
+    logger: logging.Logger | None = None,
+    *,
+    allow_breakaway: bool = True,
+) -> int | None:
+    """Create a Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (and optional BREAKAWAY_OK)."""
     lg = logger or log
     if sys.platform != "win32":
         return None
@@ -78,7 +83,10 @@ def create_kill_on_close_job(logger: logging.Logger | None = None) -> int | None
             return None
 
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if allow_breakaway:
+            limit_flags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        info.BasicLimitInformation.LimitFlags = limit_flags
         ok = kernel32.SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,
@@ -136,7 +144,7 @@ def bind_current_process_to_kill_on_close_job(logger: logging.Logger | None = No
     if _SELF_JOB_HANDLE is not None:
         return _SELF_JOB_HANDLE
 
-    job = create_kill_on_close_job(logger=lg)
+    job = create_kill_on_close_job(logger=lg, allow_breakaway=True)
     if not job:
         return None
     try:
@@ -159,7 +167,10 @@ def bind_current_process_to_kill_on_close_job(logger: logging.Logger | None = No
             kernel32.CloseHandle(wintypes.HANDLE(job))
             return None
         _SELF_JOB_HANDLE = job
-        lg.info("Bound current process to Win32 KILL_ON_JOB_CLOSE Job Object (handle=%#x)", job)
+        lg.info(
+            "Bound current process to Win32 KILL_ON_JOB_CLOSE|BREAKAWAY_OK Job Object (handle=%#x)",
+            job,
+        )
         return job
     except Exception as exc:
         lg.warning("bind_current_process_to_kill_on_close_job error: %s", exc)

@@ -1,6 +1,6 @@
 # 边缘节点迁移方案：`zgo-hk` → `vps-do`（DigitalOcean SFO3）
 
-> 状态：**方案已定稿并完成只读预检，待择机执行**（记录日期：2026-12-12）  
+> 状态：**已完成生产切换与全量验收**（方案定稿：2026-12-12；生产切流与验收：2026-12-13）  
 > 原因：`zgo-hk`（`38.175.199.237`）即将到期，需在零额外成本、零停机风险且不干扰现有代理服务的前提下替换公网入口节点。
 
 ---
@@ -115,4 +115,25 @@
 
 - **DNS 回滚**：将 DuckDNS `lzx-mcp-hk.duckdns.org` 的 `A` 记录改回 `38.175.199.237`（`zgo-hk` 服务全程未停）。
 - **LZX 回滚**：`git checkout` 还原本地脚本变更并重启两项计划任务即可恢复 `zgo-hk` 隧道。
-- **`vps-do` 清理**：删除 `/etc/nginx/sites-{enabled,available}/lzx-mcp`、`/etc/ssh/sshd_config.d/00-02-lzx-mcp-tunnel.conf`，停用 `lzx-img-upload` 与 `lzx-mcp-images-cleanup.timer`，删除 UFW 新增的 `443/tcp` 规则，`nginx -t && systemctl reload nginx && systemctl reload ssh`，100% 恢复原状且零影响 HY2 与 `venera`。
+- **`vps-do` 清理**：删除 `/etc/nginx/sites-{enabled,available}/lzx-mcp`、`/etc/ssh/sshd_config.d/00-02-lzx-mcp-tunnel.conf`，停用 `lzx-img-upload`、`lzx-mcp-images-cleanup.timer` 与 `lzx-mcp-cert-renew.timer`，删除 UFW 新增的 `443/tcp` 规则，`nginx -t && systemctl reload nginx && systemctl reload ssh`，100% 恢复原状且零影响 HY2 与 `venera`。
+
+---
+
+## 5. 生产切流与验收实录（2026-12-13）
+
+- **Clash Verge 防自环规则（含实机补充项）**：
+  - 在 `profiles/rzzcdIv2aCFG.yaml` 与 `clash-verge.yaml` 顶部加入两条规则并通过 `verge-mihomo` 管道热重载生效：
+    - `IP-CIDR,24.199.121.61/32,香港节点,no-resolve`（防止 SSH 隧道经 `DO-SFO3-HY2` 自环）
+    - `DOMAIN,lzx-mcp-hk.duckdns.org,香港节点`（防止本机看门狗、`status.ps1`、`e2e_verify.py` 访问域名时经 `DO-SFO3-HY2` 自环）
+- **`vps-do` 边缘节点部署**：
+  - 备份 `/etc/nginx`、`/etc/ssh/sshd_config.d`、UFW 规则至 `/root/backups/lzx-mcp-predeploy/`。
+  - 新建受限隧道用户 `lzx-mcp-tunnel` 与 `/etc/ssh/sshd_config.d/00-02-lzx-mcp-tunnel.conf`（仅放行 `-R 127.0.0.1:18080` 与 `-L 127.0.0.1:18081`）。
+  - 部署 `/opt/lzx-img-upload/server.py`、`lzx-img-upload.service`（`127.0.0.1:18081`）与 `lzx-mcp-images-cleanup.timer`。
+  - UFW 放行 `24.199.121.61 443/tcp`；复用 `/opt/venera-certbot/bin/certbot` + `/var/lib/venera-acme` 签发 Let's Encrypt YE2 **ECDSA P-256 (`prime256v1`)** 90 天证书（有效期至 `2027-03-13`），启用 `/etc/nginx/sites-enabled/lzx-mcp` 与 `lzx-mcp-cert-renew.timer`。
+  - `nginx`、`hysteria-server`、`hy2-dnsmasq`、`lzx-img-upload`、`lzx-mcp-images-cleanup.timer`、`lzx-mcp-cert-renew.timer` 全程 `active`，零干扰 HY2 与 `venera`。
+- **LZX 本机适配**：
+  - 新增 `scripts/ssh_http_proxy.py` 与 `~/.ssh/config` `Host vps-do-mcp`；更新 `gateway/config.py`（`IMAGE_UPLOAD_BASE_URL=http://127.0.0.1:18081`）、`scripts/tunnel_supervisor.pyw`（`-R 18080` + `-L 18081`，看门狗经 `127.0.0.1:7897` 探测公网 `/healthz`）、`scripts/start-tunnel.ps1`、`scripts/status.ps1`、`scripts/e2e_verify.py`。
+- **全量回归验收结果**：
+  - `.\scripts\status.ps1 -NoPause`：全项绿灯（TLS YE2 89.96 天、唯一网关/守护/隧道进程、0 孤儿、0 转发失败）。
+  - 公网 E2E（`LZX_E2E_URL=https://lzx-mcp-hk.duckdns.org`）：**25/25 PASS**（OAuth 2.1 Non-rotating、8 工具预算、ConPTY/REPL/RTK、双模看图 WebP + SSH `-L 18081` 上传 + 公网 `/i/` HTTP 200、CUA/Browser 管线、懒加载 Serena、V13 并发隔离、`/healthz?detail=1` 隐私隔离全部通过）。
+  - 本地单元测试：**48/48 PASS**。

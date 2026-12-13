@@ -5,6 +5,8 @@ import base64
 import queue
 import re
 import secrets
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -13,7 +15,7 @@ from typing import Any, Awaitable, Callable
 
 from winpty import PtyProcess
 
-from .config import find_pwsh
+from .config import PROJECT_ROOT, SHELL_MAX_TIMEOUT_SEC, find_pwsh
 
 ANSI_ESCAPE_RE = re.compile(
     r"\x1B(?:"
@@ -83,6 +85,21 @@ def _strip_raw_stdin_echo(clean_text: str, command: str) -> str:
 
 _MAX_ACTIVE_CAPTURED_CHARS = 2 * 1024 * 1024
 _TRIM_ACTIVE_CAPTURED_KEEP = 1536 * 1024
+_END_MARKER_TAIL_SCAN_CHARS = 8192
+_CONCURRENT_LOCK_WAIT_SEC = 0.35
+
+
+def _search_end_marker(
+    text: str,
+    end_re: re.Pattern[str],
+    tail_window: int = _END_MARKER_TAIL_SCAN_CHARS,
+) -> re.Match[str] | None:
+    """Zero-copy tail-window regex search for __LZX_END__ sentinel.
+    Returns a match whose .start() is an exact index into `text`."""
+    if not text:
+        return None
+    start_pos = max(0, len(text) - tail_window)
+    return end_re.search(text, start_pos)
 
 
 TEST_CMD_RE = re.compile(r"(?i)\b(pytest|vitest|jest|unittest|npm\s+test|pnpm\s+test)\b")
@@ -252,6 +269,7 @@ class PersistentConPTYSession:
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _closed: bool = False
     last_used: float = field(default_factory=time.time)
+    last_output_at: float = field(default_factory=time.time)
     active_token: str | None = None
     active_start_marker: str | None = None
     active_end_re: re.Pattern[str] | None = None
@@ -341,6 +359,7 @@ class PersistentConPTYSession:
                 try:
                     data = self.proc.read(4096)
                     if data:
+                        self.last_output_at = time.time()
                         self._chunks.put(data)
                 except EOFError:
                     break
@@ -379,11 +398,18 @@ class ConPTYShellPool:
     """Named persistent PowerShell ConPTY sessions on Windows 11.
     Preserves working directory, environment variables, and venv across calls."""
 
-    def __init__(self, default_cwd: str | None = None, idle_timeout_sec: float = 1800.0) -> None:
+    def __init__(
+        self,
+        default_cwd: str | None = None,
+        idle_timeout_sec: float = 1800.0,
+        max_timeout_sec: float | None = None,
+    ) -> None:
         self.default_cwd = default_cwd or str(Path.home())
         self.idle_timeout_sec = max(60.0, float(idle_timeout_sec))
+        self.max_timeout_sec = max(5.0, float(SHELL_MAX_TIMEOUT_SEC if max_timeout_sec is None else max_timeout_sec))
         self.pwsh_path = find_pwsh()
         self._sessions: dict[str, PersistentConPTYSession] = {}
+        self._session_init_locks: dict[str, asyncio.Lock] = {}
         self._pool_lock = asyncio.Lock()
         self._reaper_task: asyncio.Task[None] | None = None
         self._reclaim_count: int = 0
@@ -408,18 +434,27 @@ class ConPTYShellPool:
         for name, sess in list(self._sessions.items()):
             if sess._lock.locked():
                 continue
-            if not sess.proc.isalive() or (now - sess.last_used) >= self.idle_timeout_sec:
+            alive = sess.proc.isalive()
+            if alive and sess.active_token is not None:
+                # Never reclaim a live ConPTY session that still has an active foreground command running.
+                continue
+            if not alive or (now - sess.last_used) >= self.idle_timeout_sec:
                 sess.close()
                 self._sessions.pop(name, None)
+                init_lock = self._session_init_locks.get(name)
+                if init_lock is not None and not init_lock.locked():
+                    self._session_init_locks.pop(name, None)
                 reclaimed += 1
         self._reclaim_count += reclaimed
         return reclaimed
 
     def status(self) -> dict[str, Any]:
         alive = [name for name, s in self._sessions.items() if s.proc.isalive()]
+        busy = [name for name, s in self._sessions.items() if s.proc.isalive() and s.active_token is not None]
         return {
             "active_sessions": len(alive),
             "session_names": alive,
+            "busy_sessions": busy,
             "idle_timeout_sec": self.idle_timeout_sec,
             "reclaim_count": self._reclaim_count,
         }
@@ -465,10 +500,12 @@ class ConPTYShellPool:
 
     async def get_or_create(self, name: str, cwd: str | None = None, reset: bool = False) -> PersistentConPTYSession:
         async with self._pool_lock:
+            init_lock = self._session_init_locks.setdefault(name, asyncio.Lock())
+        async with init_lock:
             existing = self._sessions.get(name)
             if reset and existing is not None:
                 existing.close()
-                del self._sessions[name]
+                self._sessions.pop(name, None)
                 existing = None
             if existing is not None and existing.proc.isalive() and not existing._closed:
                 existing.last_used = time.time()
@@ -493,6 +530,9 @@ class ConPTYShellPool:
         if close:
             async with self._pool_lock:
                 existing = self._sessions.pop(session, None)
+                init_lock = self._session_init_locks.get(session)
+                if init_lock is not None and not init_lock.locked():
+                    self._session_init_locks.pop(session, None)
             if existing is not None:
                 existing.close()
                 return {"ok": True, "session": session, "closed": True, "was_active": True}
@@ -503,7 +543,7 @@ class ConPTYShellPool:
             if blocked:
                 return {"ok": False, "session": session, "error": blocked}
 
-        timeout_sec = max(1.0, min(float(timeout_sec), 300.0))
+        timeout_sec = max(1.0, min(float(timeout_sec), self.max_timeout_sec))
         sess = await self.get_or_create(session, cwd=cwd, reset=reset)
 
         # Lock-free concurrent Ctrl+C: interrupt an in-flight command immediately instead of waiting on sess._lock
@@ -523,7 +563,31 @@ class ConPTYShellPool:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
 
-        async with sess._lock:
+        # Fail fast on concurrent new commands targeting the same busy session instead of blocking
+        # silently on sess._lock until the remote MCP client drops the connection.
+        is_new_command = not interrupt and not raw_stdin and bool(command.strip())
+        if is_new_command and sess._lock.locked():
+            t_wait = time.perf_counter()
+            try:
+                await asyncio.wait_for(sess._lock.acquire(), timeout=_CONCURRENT_LOCK_WAIT_SEC)
+            except asyncio.TimeoutError:
+                return {
+                    "ok": False,
+                    "session": session,
+                    "busy": True,
+                    "still_running": True,
+                    "cwd": sess.cwd,
+                    "elapsed_ms": round((time.perf_counter() - t_wait) * 1000, 1),
+                    "error": (
+                        f"Session '{session}' is busy executing another command right now. "
+                        f"Pass a distinct session name (e.g. session='s2') to run commands in parallel, "
+                        f"or call shell_run(command='', session='{session}') to poll / interrupt=True to Ctrl+C."
+                    ),
+                }
+        else:
+            await sess._lock.acquire()
+
+        try:
             t0 = time.perf_counter()
             if interrupt:
                 sess.proc.write("\x03")
@@ -581,7 +645,7 @@ class ConPTYShellPool:
 
                         if sess.active_token and sess.active_end_re and sess.active_start_marker:
                             after_start = sess.get_active_after_start()
-                            m = sess.active_end_re.search(after_start)
+                            m = _search_end_marker(after_start, sess.active_end_re)
                             if m:
                                 raw_body = strip_ansi(raw_delta)
                                 m_delta = sess.active_end_re.search(raw_body)
@@ -711,7 +775,7 @@ class ConPTYShellPool:
                         if chunk or first_check:
                             first_check = False
                             after_start = sess.get_active_after_start()
-                            m = sess.active_end_re.search(after_start)
+                            m = _search_end_marker(after_start, sess.active_end_re)
                             if m:
                                 raw_body = after_start[:m.start()].rstrip("\n")
                                 if sess.active_compact:
@@ -923,7 +987,7 @@ class ConPTYShellPool:
                     sess.append_active_captured(chunk)
                     if sess.active_start_found:
                         after_start = sess.get_active_after_start()
-                        m = end_re.search(after_start)
+                        m = _search_end_marker(after_start, end_re)
                         if m:
                             raw_body = after_start[:m.start()].rstrip("\n")
                             if compact:
@@ -992,6 +1056,8 @@ class ConPTYShellPool:
             if timeout_compacted:
                 timeout_res["compacted"] = True
             return timeout_res
+        finally:
+            sess._lock.release()
 
     def close_all(self) -> None:
         if self._reaper_task is not None and not self._reaper_task.done():
@@ -1000,3 +1066,113 @@ class ConPTYShellPool:
         for s in list(self._sessions.values()):
             s.close()
         self._sessions.clear()
+
+
+def spawn_detached_command(
+    command: str,
+    *,
+    cwd: str | None = None,
+    log_path: str | None = None,
+) -> dict[str, Any]:
+    """Launch a PowerShell command as a fully detached background OS process that survives
+    ConPTY GC, MCP session expiration, and even gateway restarts (via CREATE_BREAKAWAY_FROM_JOB)."""
+    if not command or not command.strip():
+        return {"ok": False, "detached": True, "error": "detach=True requires a non-empty command."}
+
+    if cwd:
+        cwd_path = Path(cwd)
+        if not cwd_path.is_dir():
+            return {"ok": False, "detached": True, "error": f"Working directory does not exist: {cwd}"}
+        target_cwd = str(cwd_path)
+    else:
+        target_cwd = str(Path.home())
+
+    if log_path:
+        target_log = Path(log_path)
+        if not target_log.is_absolute():
+            target_log = Path(target_cwd) / target_log
+    else:
+        detached_dir = PROJECT_ROOT / "logs" / "detached"
+        ts_tag = time.strftime("%Y%m%d-%H%M%S")
+        target_log = detached_dir / f"detached-{ts_tag}-{secrets.token_hex(3)}.log"
+
+    target_log.parent.mkdir(parents=True, exist_ok=True)
+
+    user_b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
+    bootstrap = "\n".join(
+        [
+            "$ProgressPreference = 'SilentlyContinue'",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+            "$OutputEncoding = [System.Text.Encoding]::UTF8",
+            f". ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{user_b64}'))))",
+        ]
+    )
+    pwsh_path = find_pwsh()
+    argv = [pwsh_path, "-NoLogo", "-NoProfile", "-Command", bootstrap]
+
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    create_breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+
+    breakaway_ok = False
+    log_f = open(target_log, "ab")
+    try:
+        if sys.platform == "win32":
+            flags_breakaway = create_no_window | create_new_group | create_breakaway
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=target_cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    creationflags=flags_breakaway,
+                    close_fds=True,
+                )
+                breakaway_ok = True
+            except PermissionError:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=target_cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    creationflags=create_no_window | create_new_group,
+                    close_fds=True,
+                )
+        else:
+            proc = subprocess.Popen(
+                argv,
+                cwd=target_cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+            breakaway_ok = True
+    finally:
+        log_f.close()
+
+    pid = proc.pid
+    # Fire-and-forget detached process: release parent-side Popen handle cleanly without ResourceWarning.
+    try:
+        if sys.platform == "win32" and getattr(proc, "_handle", None):
+            proc._handle.Close()
+        proc._child_created = False
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "detached": True,
+        "pid": pid,
+        "cwd": target_cwd,
+        "log_path": str(target_log),
+        "job_breakaway": breakaway_ok,
+        "hint": (
+            f"Detached background process started (PID {pid}). "
+            f"Use read_file(path='{target_log}', start_line=-50) to inspect logs, "
+            f"or Stop-Process -Id {pid} to stop it."
+        ),
+    }
