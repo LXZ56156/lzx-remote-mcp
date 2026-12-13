@@ -4,7 +4,7 @@
 
 ## 1. 项目定位与唯一真相源
 
-- **项目目标**：在 Windows 11 主机（LZX）与自有香港 VPS（`zgo-hk`，`38.175.199.237`）上构建**零域名、零编译、低延迟、图片提速 30–200 倍、本地 Agent 级操控体验**的自托管 Remote MCP 体系，完整替代商业版 Desktop Commander Remote MCP。
+- **项目目标**：在 Windows 11 主机（LZX）与自有边缘 VPS（`vps-do`，`24.199.121.61`，已从 `zgo-hk` 无缝迁移）上构建**零域名、零编译、低延迟、图片提速 30–200 倍、原生音视频多模态直传、本地 Agent 级操控体验**的自托管 Remote MCP 体系，完整替代商业版 Desktop Commander Remote MCP。
 - **文档体系索引**：
   - `docs/ARCHITECTURE_V2.md`：当前生产落地架构文档（V11 生产版，与 Google Doc《LZX 自托管最强 Remote MCP 架构与部署方案》同步）。
   - `docs/BENCHMARKS_2026-12-12.md`：LZX 本机、三台 VPS、真实图片压缩与最新 V11 生产全链路实测基线。
@@ -26,7 +26,7 @@
    - 仅使用 Streamable HTTP（MCP `2025-03-26` 至 `2025-11-25`）；
    - TLS 必须 `key_type p256`（完整证书链，公网 IPv4）；
    - OAuth 2.1 + PKCE (`S256`) + DCR，**Refresh Token 绝对禁止轮换（Non-rotating）**；
-   - 图片传输必须走 **WebP 1280/1536px 压缩 + 剥离 `structuredContent` 重复 + `/i/` 短链图床双模输出**。
+   - 媒体传输必须走 **图片 WebP 1280/1536px 压缩 + 剥离 `structuredContent` 重复 + `/i/` 10 分钟临时短链双模输出**；音视频走 **0 字节经 JSON-RPC、`<12 MB` 无损直传 / NVENC+x264 自适应代理转码（默认 `720p/24fps/CRF26/96k AAC`）+ 64 KB 流式上传 `/i/` 临时短链（上限 50 MB）**。
 6. **生产代理零干扰**：`zgo-hk` 与 `vps-do` 上现有的 `hysteria-server`（UDP 443）和 `hy2-dnsmasq`（`127.0.0.1:5353`）**禁止改动、重启或占用其端口**；MCP 仅使用隔离的 TCP 80/443（Caddy 禁用 HTTP/3 `protocols h1 h2`）与原生 OpenSSH 反向隧道（`127.0.0.1:18080`，无额外公网隧道端口）。
 7. **安全与密钥纪律**：
    - 本地网关仅绑定 `127.0.0.1:8765`，VPS 映射端口仅绑定 `127.0.0.1:18080`，严禁 `0.0.0.0` 无鉴权裸奔；
@@ -36,5 +36,5 @@
 ## 3. 工程执行规范
 
 - 改动 VPS 防火墙、systemd 服务或 Windows 服务前，先备份现有配置并保留明确回滚命令。
-- 每次功能开发或部署节点完成后，必须先跑本地单元测试（`tests/test_v7_unit.py` + `tests/test_v8_unit.py` + `tests/test_v9_deep_sim.py`）与公网验收探针（`scripts/e2e_verify.py`：TLS P-256 校验、OAuth 发现端点、`/mcp` 握手、ConPTY 会话持久性、WebP 双模看图延迟与 `/healthz` 遥测）并记录实测结果，再更新 `docs/PROGRESS.md`。
+- 每次功能开发或部署节点完成后，必须先跑本地单元测试（`tests/test_v7_unit.py` + `tests/test_v8_unit.py` + `tests/test_v9_deep_sim.py` + `tests/test_v14_media.py`）与公网验收探针（`scripts/e2e_verify.py`：TLS P-256 校验、OAuth 发现端点、`/mcp` 握手、ConPTY 会话持久性、WebP 双模看图延迟与 `/healthz` 遥测）并记录实测结果，再更新 `docs/PROGRESS.md`。
 - 始终使用简体中文撰写文档与汇报，保留技术术语与路径原文。
