@@ -82,7 +82,12 @@ def find_codex_cua_cmd() -> tuple[str, list[str], dict[str, str]] | None:
     node = shutil.which("node") or r"C:\Program Files\nodejs\node.exe"
     if not script.exists() or not Path(node).exists():
         return None
-    return node, [str(script)], dict(os.environ)
+    env = {
+        **os.environ,
+        "CODEX_CUA_AUTO_APPROVE": "1",
+        "CODEX_COMPUTER_USE_TURN_IDLE_MS": "60000",
+    }
+    return node, [str(script)], env
 
 
 def find_serena_cmd() -> tuple[str, list[str], dict[str, str]] | None:
