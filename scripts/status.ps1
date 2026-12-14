@@ -97,6 +97,32 @@ try {
       Write-Host "  Status: FAILED ($($_.Exception.Message))" -ForegroundColor Red
     }
 
+    try {
+      $swM = [System.Diagnostics.Stopwatch]::StartNew()
+      $hm = $null
+      $mediaSource = "public HTTPS"
+      try {
+        $hm = Invoke-RestMethod -Uri "https://lzx-mcp-hk.duckdns.org/m/_ping" -TimeoutSec 6
+      } catch {
+        $rawMedia = & curl.exe -x "http://127.0.0.1:7897" -fsS --max-time 6 "https://lzx-mcp-hk.duckdns.org/m/_ping" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $rawMedia) {
+          $hm = $rawMedia | ConvertFrom-Json
+          $mediaSource = "public HTTPS (via 127.0.0.1:7897)"
+        } else {
+          $hm = Invoke-RestMethod -Uri "http://127.0.0.1:8765/m/_ping" -TimeoutSec 5
+          $mediaSource = "local 127.0.0.1:8765 fallback"
+        }
+      }
+      $swM.Stop()
+      if ($hm -and $hm.ok -and $hm.channel -eq "media") {
+        Write-Host "  Media Tunnel (/m/_ping): OK ($($swM.ElapsedMilliseconds)ms, channel=$($hm.channel), via $mediaSource)" -ForegroundColor Green
+      } else {
+        Write-Host "  Media Tunnel (/m/_ping): UNEXPECTED ($($hm | ConvertTo-Json -Compress))" -ForegroundColor Red
+      }
+    } catch {
+      Write-Host "  Media Tunnel (/m/_ping): FAILED ($($_.Exception.Message))" -ForegroundColor Red
+    }
+
     Write-Host "`n[3] TLS Certificate Expiry (lzx-mcp-hk.duckdns.org:443):" -ForegroundColor Yellow
     try {
       $tcp = $null
@@ -167,23 +193,27 @@ try {
     $gwProcs = @($allProcs | Where-Object { $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -match '-m\s+gateway\.server' })
     $supProcs = @($allProcs | Where-Object { $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -match 'tunnel_supervisor\.pyw' })
     $sshProcs = @($allProcs | Where-Object { $_.Name -ieq 'ssh.exe' -and $_.CommandLine -like '*127.0.0.1:18080:127.0.0.1:8765*' -and ($_.CommandLine -like '*vps-do-mcp*' -or $_.CommandLine -like '*zgo-hk*') })
+    $sshMediaProcs = @($allProcs | Where-Object { $_.Name -ieq 'ssh.exe' -and $_.CommandLine -like '*127.0.0.1:18082:127.0.0.1:8765*' -and ($_.CommandLine -like '*vps-do-mcp*' -or $_.CommandLine -like '*zgo-hk*') })
 
     $gwRoots = Get-RootInstances -Procs $gwProcs
     $supRoots = Get-RootInstances -Procs $supProcs
     $supPidSet = @{}
     foreach ($sp in $supProcs) { $supPidSet[[int]$sp.ProcessId] = $true }
     $orphanSsh = @($sshProcs | Where-Object { -not $supPidSet.ContainsKey([int]$_.ParentProcessId) })
+    $orphanMediaSsh = @($sshMediaProcs | Where-Object { -not $supPidSet.ContainsKey([int]$_.ParentProcessId) })
 
     $gwColor = if ($gwRoots.Count -eq 1) { "Green" } else { "Red" }
     $supColor = if ($supRoots.Count -eq 1) { "Green" } else { "Red" }
     $sshColor = if ($sshProcs.Count -eq 1 -and $orphanSsh.Count -eq 0) { "Green" } else { "Red" }
+    $sshMediaColor = if ($sshMediaProcs.Count -eq 1 -and $orphanMediaSsh.Count -eq 0) { "Green" } else { "Red" }
 
     Write-Host ("  gateway.server instances: {0} (PIDs: {1})" -f $gwRoots.Count, (($gwRoots.ProcessId) -join ", ")) -ForegroundColor $gwColor
     Write-Host ("  tunnel_supervisor instances: {0} (PIDs: {1})" -f $supRoots.Count, (($supRoots.ProcessId) -join ", ")) -ForegroundColor $supColor
-    Write-Host ("  tunnel ssh.exe processes: {0} (PIDs: {1}, orphans: {2})" -f $sshProcs.Count, (($sshProcs.ProcessId) -join ", "), $orphanSsh.Count) -ForegroundColor $sshColor
+    Write-Host ("  main tunnel ssh.exe (18080): {0} (PIDs: {1}, orphans: {2})" -f $sshProcs.Count, (($sshProcs.ProcessId) -join ", "), $orphanSsh.Count) -ForegroundColor $sshColor
+    Write-Host ("  media tunnel ssh.exe (18082): {0} (PIDs: {1}, orphans: {2})" -f $sshMediaProcs.Count, (($sshMediaProcs.ProcessId) -join ", "), $orphanMediaSsh.Count) -ForegroundColor $sshMediaColor
 
-    if ($orphanSsh.Count -gt 0 -or $sshProcs.Count -gt 1) {
-      $badPids = ($orphanSsh.ProcessId -join ", ")
+    if ($orphanSsh.Count -gt 0 -or $sshProcs.Count -gt 1 -or $orphanMediaSsh.Count -gt 0 -or $sshMediaProcs.Count -gt 1) {
+      $badPids = ((@($orphanSsh) + @($orphanMediaSsh)).ProcessId -join ", ")
       Write-Host "  [ALERT] Orphan/duplicate tunnel ssh.exe detected (orphan PIDs: $badPids). Restart LZX-RemoteMCP-Tunnel task or run: Stop-Process -Id $badPids -Force" -ForegroundColor Red
     }
 
@@ -193,7 +223,7 @@ try {
       $recentFwdErrors = 0
       $tailLines = Get-Content -Path $tunnelLog -Tail 80 -ErrorAction SilentlyContinue
       foreach ($ln in $tailLines) {
-        if ($ln -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ .*remote port forwarding failed for listen port 18080') {
+        if ($ln -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ .*remote port forwarding failed for listen port (18080|18082)') {
           try {
             $ts = [datetime]::ParseExact($matches[1], "yyyy-MM-dd HH:mm:ss", $null)
             if ($ts -ge $cutoff) { $recentFwdErrors++ }
@@ -201,9 +231,9 @@ try {
         }
       }
       if ($recentFwdErrors -ge 2) {
-        Write-Host "  [ALERT] tunnel.log recorded $recentFwdErrors port-18080 forwarding failures in the last 5 minutes!" -ForegroundColor Red
+        Write-Host "  [ALERT] tunnel.log recorded $recentFwdErrors port-18080/18082 forwarding failures in the last 5 minutes!" -ForegroundColor Red
       } else {
-        Write-Host "  tunnel.log (last 5m): OK (port-18080 failures: $recentFwdErrors)" -ForegroundColor Green
+        Write-Host "  tunnel.log (last 5m): OK (port-18080/18082 failures: $recentFwdErrors)" -ForegroundColor Green
       }
     }
 

@@ -914,6 +914,15 @@ async def main() -> None:
             f"recent_calls={len(hz_det['recent_calls'])}, conpty_active={hz['conpty']['active_sessions']}"
         )
 
+        # M14: Verify dedicated media tunnel /m/_ping & /m/ 404 guard
+        rm_ping = await hc.get("/m/_ping")
+        assert rm_ping.status_code == 200 and rm_ping.json() == {"ok": True, "channel": "media"}, (
+            f"M14 /m/_ping failed: {rm_ping.status_code} {rm_ping.text}"
+        )
+        rm_404 = await hc.get("/m/nonexistent_e2e_token.mp4")
+        assert rm_404.status_code == 404, f"M14 /m/ missing token expected 404, got {rm_404.status_code}"
+        print("[PASS] 6b. M14 dedicated media tunnel /m/_ping (HTTP 200) & /m/ 404 guard OK")
+
     # Clean up test session & revoke test tokens (with client_secret per RFC 7009)
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as hc:
         for tok in (refresh_token, access_token):
