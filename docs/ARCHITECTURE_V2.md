@@ -34,7 +34,7 @@
 
 | 能力领域 | **最终采用：本地已有方案** | 淘汰的通用开源替代 | 胜出理由 |
 | :--- | :--- | :--- | :--- |
-| **桌面 Computer Use** | **`codex-cua`** (`@jellyfish-p/codex-computer-use-mcp` v0.6.2) | `windows-mcp-server` / `Windows-MCP` | 底层直调 OpenAI 官方原生 `@oai/sky` (`codex-computer-use.exe`)，仅 14 工具，原生支持 `get_window_state(include_text=true, include_screenshot=false)` 无障碍树索引定位；接入网关 WebP 中间件彻底解决远程截图慢 |
+| **桌面 Computer Use** | **`codex-cua`** (`@jellyfish-p/codex-computer-use-mcp` v0.6.2) | `windows-mcp-server` / `Windows-MCP` | 底层直调 OpenAI 官方原生 `@oai/sky` (`codex-computer-use.exe`)，仅 14 工具，支持 Win32/Explorer 等窗口的无障碍树索引定位（WinUI 3 / MSIX 壳应用回退截图坐标）；网关注入 `CODEX_CUA_AUTO_APPROVE=1` 与 `60s` turn 超时，配合本地补丁实现无头自动授权持久化、MSIX `.exe` 别名解析、过期 `screenshotId` 自愈与非致命错误热会话保持；接入网关 WebP 中间件解决远程截图慢 |
 | **浏览器自动化** | **`codex-browser`**（主力）+ **`agent-browser`**（Edge 隔离兜底） | `Playwright MCP` | 原生复用日常 Edge 真实登录态与扩展，全程真后台静默（`CODEX_BRIDGE_NO_AUTO_FOREGROUND=1` 不抢焦点），`codex_screenshot` 原生支持 `webp`/`jpeg` |
 
 ## 4. 65+ 工具上下文防爆策略（三层组合拳）
