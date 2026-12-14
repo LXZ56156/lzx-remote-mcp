@@ -10,7 +10,8 @@
 | **隧道与媒体链路** | OpenSSH `vps-do-mcp`（受限用户 `lzx-mcp-tunnel`，经本机 `127.0.0.1:7897` HTTP CONNECT + Clash `MCP防自环出口` fallback `['自建-HK-Zgo-HY2', 'DIRECT']`），独立双 TCP 隧道：主控 `-R 18080` + 图床 `-L 18081`、媒体流 `-R 18082`（`/m/` 零落盘直出上限 100 MB） |
 | **工具预算 / 子系统** | 精确 **8** 顶层工具（5 直通 + 3 声明式路由），收纳 **53** 子工具：`codex-browser`(16) + `codex-cua`(14) + 懒加载 `Serena`(23) |
 | **守护与自愈** | 无窗口 `pythonw.exe` 计划任务 + Win32 `KILL_ON_JOB_CLOSE\|BREAKAWAY_OK` Job Object（支持 `shell_run(detach=True)` 独立脱离长任务）+ Streamable HTTP 8h 会话保活 + ConPTY 运行中会话防误杀 + 同会话并发快速 `busy` 与 25s 单次超时封顶 + 真实网页端全链路错误遥测（`logs/errors.jsonl` + `scripts/error_report.py`）+ 隧道活跃流量守卫看门狗 |
-| **回归验收基线** | 本地单元测试 **50/50 PASS** ｜ 公网 E2E **25/25 PASS** ｜ 双隧道 `/healthz` + `/m/_ping` + 原生视频流式实测全绿 |
+| **回归验收基线** | 本地单元测试 **50/50 PASS** ｜ 公网 E2E **26/26 项（含 `/m/_ping`）** ｜ 双隧道 `status.ps1` + 22.85 MB 并发压测全绿 |
+| **代码仓库** | 公开 GitHub 仓库 `https://github.com/LXZ56156/lzx-remote-mcp`（`main...origin/main`，已审无 `.secrets/` 历史残留） |
 | **维护模式** | **稳定封版（v1.0 Freeze）**——停止主动找茬式重构，转为真实使用痛点驱动维护 |
 | **历史路线图归档** | V3–V8 审计与优化路线图已统一归档至 `docs/archive/` |
 
@@ -226,4 +227,5 @@
     - `gateway/server.py` 新增 `/m/_ping` 媒体隧道健康探针与 `/m/{name}`（`GET`/`HEAD`）零落盘 `FileResponse` 流式端点，并在 `gateway_lifespan` 关闭时调用 `MEDIA_REGISTRY.cleanup_all()`。
     - `gateway/core_tools.py` 将 `read_image_fast` 音视频分支切换为 `MEDIA_REGISTRY.register(...)` 秒级返回 `/m/<token>.<ext>`（`upload_ms=0.0`，`delivery='direct_media_stream'`）。
     - `scripts/tunnel_supervisor.pyw` 新增独立守护线程 `_run_media_tunnel_loop` 启动第二个独立 `ssh.exe` 进程（`-R 127.0.0.1:18082:127.0.0.1:8765`），纳入统一 Win32 Job Object 与按端口隔离的孤儿清理，与主控隧道 `18080` 物理隔离 TCP 拥塞窗口。
-  - **验收结果**：扩展 `tests/test_v14_media.py`（全量本地单测 **50/50 PASS**）；经冷备重启网关与隧道后实测：LZX 与 `vps-do` 各自稳定运行两条独立 `ssh.exe`/`sshd` 进程（`18080` + `18082`），`/m/_ping` 返回 HTTP 200 `{"ok":true,"channel":"media"}`，`2026-07-25_01-22-00.mp4`（1.01 MB）0.0 ms 返回 `/m/` 短链，云端流式拉取 1,055,331 字节仅耗 **1.65 s**（TTFB 0.76 s，`vps-do` 磁盘零写入），原生音视频直读完整通过。
+    - `scripts/status.ps1` 与 `scripts/e2e_verify.py` 适配双隧道体检：新增公网 `/m/_ping` 探针、`18080`/`18082` 独立 `ssh.exe` 进程与日志监控及 `/m/` 404 边界校验。
+  - **验收与发布**：扩展 `tests/test_v14_media.py`（全量单测 **50/50 PASS**）；`status.ps1` 全绿；1.01 MB 短片无损直传拉取 **1.65 s**；33.77 MB / 77.53 s 大视频经本机 `h264_nvenc` **4.05 s** 转码为 **22.85 MB** 后以 **3.28 MB/s**（**7.31 s**）流式拉完，期间并发 3 次主控 `/healthz` 均 **0.39–0.49 s** 零阻塞；全量历史安全审计无泄露后已创建并推送公开 GitHub 仓库 `https://github.com/LXZ56156/lzx-remote-mcp`。
