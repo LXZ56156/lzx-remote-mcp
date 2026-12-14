@@ -24,9 +24,9 @@ from fastmcp.tools import ToolResult
 from mcp.types import TextContent, ToolAnnotations
 from PIL import Image, ImageGrab, ImageOps
 
-from .config import SECRETS_DIR, find_pwsh
+from .config import PUBLIC_BASE_URL, SECRETS_DIR, find_pwsh
 from .image_middleware import ImagePipeline
-from .media_pipeline import MEDIA_EXTENSIONS, prepare_media_for_upload
+from .media_pipeline import MEDIA_EXTENSIONS, MEDIA_REGISTRY, prepare_media_for_upload
 from .shell_pool import ConPTYShellPool, spawn_detached_command, truncate_output
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif"}
@@ -2168,7 +2168,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
     ) -> ToolResult:
         """Ultra-fast dual-mode image & native video/audio reader:
         - Images (.png/.jpg/.webp/etc.): EXIF-fixes and compresses to WebP + uploads a 10-minute ephemeral HTTPS short URL.
-        - Video/Audio (.mp4/.mov/.mkv/.webm/.mp3/.m4a/.wav/etc.): probes via ffprobe, passes small H.264+AAC MP4/audio (<12MB) through losslessly or transcodes larger clips with NVENC/x264 adaptive presets (media_preset='balanced'|'fast'|'high'|'source', optional start_sec/end_sec trim or audio_only=True), and uploads a 10-minute ephemeral HTTPS short URL (up to 50MB) for native cloud multimodal viewing.
+        - Video/Audio (.mp4/.mov/.mkv/.webm/.mp3/.m4a/.wav/etc.): probes via ffprobe, passes small H.264+AAC MP4/audio (<12MB) through losslessly or transcodes larger clips with NVENC/x264 adaptive presets (media_preset='balanced'|'fast'|'high'|'source', optional start_sec/end_sec trim or audio_only=True), and serves a 10-minute ephemeral zero-disk HTTPS stream URL (/m/, up to 100MB, isolated on dedicated media tunnel) for native cloud multimodal viewing.
         Special path values:
         - 'clipboard': capture the current Windows clipboard image directly (e.g. after Win+Shift+S).
         - 'screen': capture a fresh desktop screenshot directly (skip PNG round-trip; set all_screens=True for multi-monitor).
@@ -2262,18 +2262,20 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                         audio_only=audio_only,
                     )
                     try:
-                        media_url, upload_ms, upload_err = await image_pipeline.upload_media_file(
-                            out_path, out_ext, content_type
+                        entry = MEDIA_REGISTRY.register(
+                            out_path,
+                            out_ext,
+                            content_type,
+                            cleanup_temp=cleanup_temp,
                         )
-                    finally:
+                    except Exception:
                         if cleanup_temp:
                             out_path.unlink(missing_ok=True)
-                    if not media_url:
-                        return ToolResult(
-                            content=[TextContent(type="text", text=f"Failed to upload media '{p.name}': {upload_err or 'unknown error'}")],
-                            is_error=True,
-                        )
-                    media_meta["upload_ms"] = upload_ms
+                        raise
+                    base_url = (getattr(image_pipeline, "public_base_url", "") or PUBLIC_BASE_URL).rstrip("/")
+                    media_url = f"{base_url}/m/{entry.name}"
+                    media_meta["upload_ms"] = 0.0
+                    media_meta["delivery"] = "direct_media_stream"
                     media_meta["url"] = media_url
                     dim_str = (
                         f"{media_meta['width']}x{media_meta['height']} "
@@ -2287,7 +2289,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                         f"Source: {p.name}\n"
                         f"[Media {media_meta['media_kind'].upper()} {media_meta['mode']} ({media_meta['encoder']}, preset={media_meta['preset']}) | "
                         f"{dim_str}{dur_str} | {orig_mb:.2f}MB -> {out_mb:.2f}MB | "
-                        f"transcode {media_meta['transcode_ms']}ms | upload {upload_ms}ms]\n"
+                        f"transcode {media_meta['transcode_ms']}ms | stream 0ms (zero-disk /m/)]\n"
                         f"Media URL (10m TTL): {media_url}\n"
                         f"Metadata: {json.dumps(media_meta, ensure_ascii=False)}"
                     )

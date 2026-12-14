@@ -46,6 +46,7 @@ def _configure_logging() -> None:
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 TUNNEL_HOST = os.environ.get("LZX_TUNNEL_HOST", "vps-do-mcp").strip() or "vps-do-mcp"
 TUNNEL_FORWARD_SPEC = "127.0.0.1:18080:127.0.0.1:8765"
+MEDIA_FORWARD_SPEC = "127.0.0.1:18082:127.0.0.1:8765"
 IMAGE_FORWARD_SPEC = "127.0.0.1:18081:127.0.0.1:18081"
 MUTEX_NAME = "Global\\LZX-RemoteMCP-Tunnel-Supervisor-Mutex"
 LOCAL_MUTEX_NAME = "Local\\LZX-RemoteMCP-Tunnel-Supervisor-Mutex"
@@ -222,15 +223,17 @@ def acquire_single_instance_mutex() -> int | None:
     return 1
 
 
-def cleanup_orphan_tunnel_ssh() -> int:
-    """Terminate any lingering ssh.exe processes holding our -R 127.0.0.1:18080:127.0.0.1:8765 tunnel."""
+def cleanup_orphan_tunnel_ssh(forward_spec: str | None = None) -> int:
+    """Terminate lingering ssh.exe processes holding our -R 18080 and/or -R 18082 tunnel."""
     if sys.platform != "win32":
         return 0
     ps = shutil.which("pwsh") or shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    specs = [forward_spec] if forward_spec else [TUNNEL_FORWARD_SPEC, MEDIA_FORWARD_SPEC]
+    spec_clause = " -or ".join(f"$_.CommandLine -like '*{s}*'" for s in specs)
     script = (
         "$killed = @();"
         "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | Where-Object { "
-        "$_.CommandLine -and $_.CommandLine -like '*127.0.0.1:18080:127.0.0.1:8765*' -and "
+        f"$_.CommandLine -and ({spec_clause}) -and "
         "($_.CommandLine -like '*vps-do-mcp*' -or $_.CommandLine -like '*zgo-hk*') "
         "} | ForEach-Object { "
         "try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $killed += $_.ProcessId } catch {} "
@@ -247,12 +250,87 @@ def cleanup_orphan_tunnel_ssh() -> int:
         )
         pids = [x.strip() for x in res.stdout.strip().split(",") if x.strip()]
         if pids:
-            logger.warning("Cleaned up orphan tunnel ssh.exe PIDs: %s", ", ".join(pids))
+            logger.warning("Cleaned up orphan tunnel ssh.exe PIDs (%s): %s", ",".join(specs), ", ".join(pids))
             time.sleep(0.5)
         return len(pids)
     except Exception as exc:
         logger.warning("Orphan ssh cleanup check failed: %s", exc)
         return 0
+
+
+def _run_media_tunnel_loop(ssh: str, job_handle: int | None) -> None:
+    """Maintain a dedicated 2nd independent SSH TCP tunnel (-R 18082) for /m/ media streaming."""
+    backoff = 2
+    cmd = [
+        ssh,
+        "-N",
+        "-T",
+        "-o", "BatchMode=yes",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=2",
+        "-o", "TCPKeepAlive=yes",
+        "-o", "Compression=no",
+        "-o", "ConnectTimeout=10",
+        "-R", MEDIA_FORWARD_SPEC,
+        TUNNEL_HOST,
+    ]
+    while True:
+        t0 = time.monotonic()
+        port_forward_failed = False
+        logger.info("Starting dedicated media SSH tunnel -> %s (-R %s)", TUNNEL_HOST, MEDIA_FORWARD_SPEC)
+        proc: subprocess.Popen[str] | None = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+            )
+            assign_process_to_job(job_handle, proc, logger=logger)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if line:
+                    if "remote port forwarding failed for listen port 18082" in line.lower():
+                        port_forward_failed = True
+                    logger.warning("media-ssh: %s", line)
+            rc = proc.wait()
+        except Exception as exc:
+            logger.error("Media tunnel launch error: %s", exc)
+            rc = -1
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+
+        lived = time.monotonic() - t0
+        if port_forward_failed:
+            cleanup_orphan_tunnel_ssh(MEDIA_FORWARD_SPEC)
+            backoff = max(5, min(15, backoff * 2 if lived < 30 else 5))
+        else:
+            backoff = 2 if lived >= 30 else min(15, backoff * 2)
+        logger.warning(
+            "Media tunnel exited (code=%s, lived=%.1fs, port_fwd_failed=%s), reconnecting in %ds...",
+            rc,
+            lived,
+            port_forward_failed,
+            backoff,
+        )
+        time.sleep(backoff)
 
 
 def find_ssh() -> str:
@@ -274,6 +352,13 @@ def main() -> None:
     cleanup_orphan_tunnel_ssh()
 
     ssh = find_ssh()
+    media_thread = threading.Thread(
+        target=_run_media_tunnel_loop,
+        args=(ssh, job_handle),
+        daemon=True,
+        name="media-tunnel-loop",
+    )
+    media_thread.start()
     backoff = 2
     cmd = [
         ssh,
@@ -352,7 +437,7 @@ def main() -> None:
 
         lived = time.monotonic() - t0
         if port_forward_failed:
-            cleanup_orphan_tunnel_ssh()
+            cleanup_orphan_tunnel_ssh(TUNNEL_FORWARD_SPEC)
             # Wait at least 5s so sshd ClientAliveInterval can reap stale 18080 socket
             backoff = max(5, min(15, backoff * 2 if lived < 30 else 5))
         else:

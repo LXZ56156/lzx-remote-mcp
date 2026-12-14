@@ -12,7 +12,12 @@ from fastmcp import FastMCP
 
 from gateway.core_tools import register_core_tools
 from gateway.image_middleware import ImagePipeline
-from gateway.media_pipeline import prepare_media_for_upload
+from gateway.media_pipeline import (
+    MEDIA_REGISTRY,
+    UPLOAD_MAX_BYTES,
+    EphemeralMediaRegistry,
+    prepare_media_for_upload,
+)
 from gateway.shell_pool import ConPTYShellPool
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -105,16 +110,10 @@ class TestV14MediaPipeline(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     await prepare_media_for_upload(mp4_path, start_sec=2.0, end_sec=1.0)
 
-                # 5. Tool integration: read_file hint + read_image_fast media upload + .secrets block
+                # 5. Tool integration: read_file hint + read_image_fast zero-disk /m/ stream + missing file
                 mcp = FastMCP("test-v14-media")
                 pool = ConPTYShellPool()
                 pipe = ImagePipeline(public_base_url="https://example.invalid", upload_token="tok")
-
-                async def _fake_upload_media(fp: Path | str, ext_arg: str, _ct: str):
-                    self.assertTrue(Path(fp).exists())
-                    return f"https://example.invalid/i/demo12345{ext_arg}", 12.3, None
-
-                pipe.upload_media_file = _fake_upload_media  # type: ignore[method-assign]
                 register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
 
                 try:
@@ -128,11 +127,19 @@ class TestV14MediaPipeline(unittest.TestCase):
                     )
                     self.assertFalse(getattr(r_vid, "is_error", False))
                     vid_txt = "\n".join(b.text for b in r_vid.content if getattr(b, "type", "") == "text")
-                    self.assertIn("Media URL (10m TTL): https://example.invalid/i/demo12345.mp4", vid_txt)
+                    self.assertIn("Media URL (10m TTL): https://example.invalid/m/", vid_txt)
                     self.assertIn("Metadata: ", vid_txt)
                     meta_line = [ln for ln in vid_txt.splitlines() if ln.startswith("Metadata: ")][0]
                     parsed_meta = json.loads(meta_line[len("Metadata: ") :])
                     self.assertEqual(parsed_meta["mode"], "passthrough")
+                    self.assertEqual(parsed_meta["delivery"], "direct_media_stream")
+                    self.assertEqual(parsed_meta["upload_ms"], 0.0)
+                    token_name = parsed_meta["url"].rsplit("/m/", 1)[1]
+                    reg_entry = MEDIA_REGISTRY.get(token_name)
+                    self.assertIsNotNone(reg_entry)
+                    assert reg_entry is not None
+                    self.assertEqual(reg_entry.path, mp4_path)
+                    self.assertEqual(reg_entry.content_type, "video/mp4")
 
                     r_miss = await mcp.call_tool(
                         "read_image_fast",
@@ -141,10 +148,48 @@ class TestV14MediaPipeline(unittest.TestCase):
                     miss_txt = "\n".join(b.text for b in r_miss.content if getattr(b, "type", "") == "text")
                     self.assertIn("Media file not found", miss_txt)
                 finally:
+                    MEDIA_REGISTRY.cleanup_all()
                     await pipe.aclose()
                     pool.close_all()
 
         asyncio.run(_run())
+
+    def test_ephemeral_media_registry_lifecycle(self) -> None:
+        self.assertEqual(UPLOAD_MAX_BYTES, 100 * 1024 * 1024)
+        reg = EphemeralMediaRegistry(max_entries=2)
+        with tempfile.TemporaryDirectory(prefix="lzx_v14_reg_") as td:
+            td_path = Path(td)
+            orig = td_path / "orig.mp4"
+            tmp1 = td_path / "tmp1.mp4"
+            tmp2 = td_path / "tmp2.m4a"
+            orig.write_bytes(b"orig-bytes")
+            tmp1.write_bytes(b"tmp1-bytes")
+            tmp2.write_bytes(b"tmp2-bytes")
+
+            # Invalid token names are rejected
+            self.assertIsNone(reg.get("../secret.mp4"))
+            self.assertIsNone(reg.get("bad.exe"))
+
+            # Register original (cleanup_temp=False) with tiny TTL -> expires without deleting orig
+            e_orig = reg.register(orig, ".mp4", "video/mp4", cleanup_temp=False, ttl_sec=0.0)
+            self.assertIsNone(reg.get(e_orig.name))
+            self.assertTrue(orig.exists())
+
+            # Register two temp files, then a 3rd to trigger LRU eviction of oldest temp file
+            e1 = reg.register(tmp1, ".mp4", "video/mp4", cleanup_temp=True, ttl_sec=60.0)
+            e2 = reg.register(tmp2, ".m4a", "audio/mp4", cleanup_temp=True, ttl_sec=120.0)
+            self.assertIsNotNone(reg.get(e1.name))
+            self.assertIsNotNone(reg.get(e2.name))
+            e3 = reg.register(orig, ".mp4", "video/mp4", cleanup_temp=False, ttl_sec=180.0)
+            self.assertIsNone(reg.get(e1.name))
+            self.assertFalse(tmp1.exists())
+            self.assertTrue(tmp2.exists())
+            self.assertIsNotNone(reg.get(e3.name))
+
+            # cleanup_all deletes remaining temp files but keeps original
+            reg.cleanup_all()
+            self.assertFalse(tmp2.exists())
+            self.assertTrue(orig.exists())
 
 
 if __name__ == "__main__":

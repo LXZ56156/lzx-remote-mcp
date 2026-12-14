@@ -44,7 +44,7 @@ from fastmcp.server.transforms import Visibility
 from fastmcp.tools import ToolResult
 from mcp.types import TextContent, ToolAnnotations
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse
 import uvicorn
 
 from .config import (
@@ -67,6 +67,7 @@ from .config import (
 from .core_tools import READ_ONLY_ANNOTATIONS, get_core_tools_stats, redact_secrets_text, register_core_tools
 from .image_middleware import ImageOptimizationMiddleware, ImagePipeline
 from .lazy_serena import LazySerenaManager, build_lazy_serena_server
+from .media_pipeline import MEDIA_REGISTRY
 from .oauth_provider import PersistentNonRotatingOAuthProvider
 from .shell_pool import ConPTYShellPool
 from .win_job import bind_current_process_to_kill_on_close_job
@@ -911,6 +912,7 @@ def build_gateway() -> FastMCP:
             if serena_manager is not None:
                 await serena_manager.shutdown()
             await image_pipeline.aclose()
+            MEDIA_REGISTRY.cleanup_all()
 
     mcp = FastMCP(
         name="lzx-remote-mcp",
@@ -1331,6 +1333,25 @@ def build_gateway() -> FastMCP:
             else:
                 payload["detail_restricted"] = True
         return JSONResponse(payload)
+
+    @mcp.custom_route("/m/_ping", methods=["GET"])
+    async def media_tunnel_ping(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True, "channel": "media"})
+
+    @mcp.custom_route("/m/{name}", methods=["GET", "HEAD"])
+    async def serve_ephemeral_media(request: Request):
+        name = request.path_params.get("name", "")
+        entry = MEDIA_REGISTRY.get(name)
+        if entry is None:
+            return JSONResponse({"ok": False, "error": "Media not found or expired"}, status_code=404)
+        return FileResponse(
+            path=str(entry.path),
+            media_type=entry.content_type,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     mcp._lzx_record_error = _record_error_event  # type: ignore[attr-defined]
     return mcp

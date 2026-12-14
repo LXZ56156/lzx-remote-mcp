@@ -3,8 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import secrets
 import shutil
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +19,103 @@ MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 DIRECT_UPLOAD_EXTS = {".mp4", ".m4a", ".mp3", ".wav", ".webm"}
 PASSTHROUGH_MAX_BYTES = 12 * 1024 * 1024  # 12 MB
-UPLOAD_MAX_BYTES = 50 * 1024 * 1024  # 50 MB
+UPLOAD_MAX_BYTES = 100 * 1024 * 1024  # 100 MB (zero-disk streaming cap matching cloud VM view_file)
+MEDIA_STREAM_TTL_SEC = 600.0
+_MEDIA_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}\.(mp4|m4a|mp3|wav|webm)$")
+
+
+@dataclass
+class EphemeralMediaEntry:
+    name: str
+    path: Path
+    content_type: str
+    size_bytes: int
+    cleanup_temp: bool
+    expires_at: float
+
+
+class EphemeralMediaRegistry:
+    """In-memory 10-minute TTL token registry for zero-disk /m/<token> media streaming."""
+
+    def __init__(self, *, max_entries: int = 64) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, EphemeralMediaEntry] = {}
+        self._max_entries = max_entries
+
+    def _delete_entry_file(self, entry: EphemeralMediaEntry) -> None:
+        if entry.cleanup_temp:
+            try:
+                entry.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def cleanup_expired(self) -> int:
+        now = time.monotonic()
+        expired: list[EphemeralMediaEntry] = []
+        with self._lock:
+            for k in [k for k, v in self._entries.items() if v.expires_at <= now or not v.path.exists()]:
+                expired.append(self._entries.pop(k))
+        for e in expired:
+            self._delete_entry_file(e)
+        return len(expired)
+
+    def cleanup_all(self) -> int:
+        with self._lock:
+            items = list(self._entries.values())
+            self._entries.clear()
+        for e in items:
+            self._delete_entry_file(e)
+        return len(items)
+
+    def register(
+        self,
+        path: Path,
+        ext: str,
+        content_type: str,
+        *,
+        cleanup_temp: bool,
+        ttl_sec: float = MEDIA_STREAM_TTL_SEC,
+    ) -> EphemeralMediaEntry:
+        self.cleanup_expired()
+        norm_ext = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+        token = secrets.token_urlsafe(16).replace("-", "_").replace("~", "_")
+        name = f"{token}{norm_ext}"
+        entry = EphemeralMediaEntry(
+            name=name,
+            path=path,
+            content_type=content_type,
+            size_bytes=path.stat().st_size,
+            cleanup_temp=cleanup_temp,
+            expires_at=time.monotonic() + ttl_sec,
+        )
+        evicted: list[EphemeralMediaEntry] = []
+        with self._lock:
+            while len(self._entries) >= self._max_entries:
+                oldest_k = min(self._entries, key=lambda k: self._entries[k].expires_at)
+                evicted.append(self._entries.pop(oldest_k))
+            self._entries[name] = entry
+        for e in evicted:
+            self._delete_entry_file(e)
+        return entry
+
+    def get(self, name: str) -> EphemeralMediaEntry | None:
+        if not _MEDIA_NAME_RE.match(name):
+            return None
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(name)
+            if entry is None:
+                return None
+            if entry.expires_at <= now or not entry.path.exists():
+                self._entries.pop(name, None)
+                expired = entry
+            else:
+                return entry
+        self._delete_entry_file(expired)
+        return None
+
+
+MEDIA_REGISTRY = EphemeralMediaRegistry()
 
 MIME_BY_EXT = {
     ".mp4": "video/mp4",
@@ -267,7 +366,7 @@ async def prepare_media_for_upload(
             out_bytes = out_path.stat().st_size
             if out_bytes > UPLOAD_MAX_BYTES:
                 raise ValueError(
-                    f"Transcoded audio ({out_bytes/1024/1024:.1f} MB) exceeds 50 MB limit. "
+                    f"Transcoded audio ({out_bytes/1024/1024:.1f} MB) exceeds 100 MB limit. "
                     "Pass start_sec/end_sec to trim a shorter segment."
                 )
             base_meta.update(
@@ -350,7 +449,7 @@ async def prepare_media_for_upload(
         out_bytes = out_path.stat().st_size
         if out_bytes > UPLOAD_MAX_BYTES:
             raise ValueError(
-                f"Proxy video ({out_bytes/1024/1024:.1f} MB) exceeds 50 MB upload limit. "
+                f"Proxy video ({out_bytes/1024/1024:.1f} MB) exceeds 100 MB streaming limit. "
                 "Use media_preset='fast', audio_only=True, or trim with start_sec/end_sec."
             )
         base_meta.update(

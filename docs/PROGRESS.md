@@ -7,10 +7,10 @@
 | 维度 | 当前状态 |
 | :--- | :--- |
 | **公网入口 / 证书** | `https://lzx-mcp-hk.duckdns.org/mcp` → **`vps-do` (`24.199.121.61`)** Nginx TCP 443 HTTP/2（Let's Encrypt YE2 ECDSA P-256，有效期至 `2027-03-13`，`lzx-mcp-cert-renew.timer` 自动续签） |
-| **隧道与图床链路** | OpenSSH `vps-do-mcp`（受限用户 `lzx-mcp-tunnel`，经本机 `127.0.0.1:7897` HTTP CONNECT + Clash `香港节点` 防自环），双向 `-R 127.0.0.1:18080:127.0.0.1:8765` + `-L 127.0.0.1:18081:127.0.0.1:18081` |
+| **隧道与媒体链路** | OpenSSH `vps-do-mcp`（受限用户 `lzx-mcp-tunnel`，经本机 `127.0.0.1:7897` HTTP CONNECT + Clash `MCP防自环出口` fallback `['自建-HK-Zgo-HY2', 'DIRECT']`），独立双 TCP 隧道：主控 `-R 18080` + 图床 `-L 18081`、媒体流 `-R 18082`（`/m/` 零落盘直出上限 100 MB） |
 | **工具预算 / 子系统** | 精确 **8** 顶层工具（5 直通 + 3 声明式路由），收纳 **53** 子工具：`codex-browser`(16) + `codex-cua`(14) + 懒加载 `Serena`(23) |
 | **守护与自愈** | 无窗口 `pythonw.exe` 计划任务 + Win32 `KILL_ON_JOB_CLOSE\|BREAKAWAY_OK` Job Object（支持 `shell_run(detach=True)` 独立脱离长任务）+ Streamable HTTP 8h 会话保活 + ConPTY 运行中会话防误杀 + 同会话并发快速 `busy` 与 25s 单次超时封顶 + 真实网页端全链路错误遥测（`logs/errors.jsonl` + `scripts/error_report.py`）+ 隧道活跃流量守卫看门狗 |
-| **回归验收基线** | 本地单元测试 **48/48 PASS** ｜ 公网 E2E **25/25 PASS** ｜ `scripts/status.ps1` 全绿 |
+| **回归验收基线** | 本地单元测试 **50/50 PASS** ｜ 公网 E2E **25/25 PASS** ｜ 双隧道 `/healthz` + `/m/_ping` + 原生视频流式实测全绿 |
 | **维护模式** | **稳定封版（v1.0 Freeze）**——停止主动找茬式重构，转为真实使用痛点驱动维护 |
 | **历史路线图归档** | V3–V8 审计与优化路线图已统一归档至 `docs/archive/` |
 
@@ -218,3 +218,12 @@
     - 新增 `gateway/media_pipeline.py`：`ffprobe` 元数据探测 + `<12 MB` H.264+AAC `.mp4`/音频 0 ms 无损直传 + 大素材 `h264_nvenc`（回退 `libx264 -preset ultrafast`）自适应代理转码（`media_preset='balanced'|'fast'|'high'|'source'`，默认 `balanced` 为 `720p/24fps/CRF26/96k AAC`），支持 `start_sec`/`end_sec` 区间切片与 `audio_only=True` 纯音轨提取。
     - `gateway/image_middleware.py` 新增 `upload_media_file` 64 KB 异步流式上传（动态超时 30–120 s，复用现有 SSH `-L 18081` 通道）；`gateway/core_tools.py` 扩展 `read_image_fast` 无缝承接音视频后缀（0 字节视频走 MCP JSON-RPC，仅返回 10 分钟短链 + `ffprobe` 元数据），`read_file` 遇音视频自动给出跳转提示。
   - **验收结果**：新增 `tests/test_v14_media.py`（全量本地单测 **49/49 PASS**，61.2 s）；经冷备安全重启网关后实测 `D:\projects\不明频道\2026-07-25_01-22-00.mp4`（1.01 MB，1080×1920，9.93 s）：0.0 ms 无损直传、1.16 s 上传 `vps-do`、0.93 s 云端沙盒拉取（端到端 **~2.1 s**），云端原生音视频直读完整还原动态画面与 BGM 音轨卡点。
+- [x] **M14：独立媒体 SSH 隧道（`-R 18082`）+ 零落盘 `/m/<token>` 流式直出（上限 100 MB）（2026-12-13 完成，50/50 单测 + 双隧道真机流式看片实测 PASS）**
+  - **Clash 防自环高可用加固**：针对原 `香港节点` 失效导致的公网 502，在 Clash Verge 配置中落地专用 `fallback` 策略组 `MCP防自环出口`（`['自建-HK-Zgo-HY2', 'DIRECT']`，故障自动切直连），并通过命名管道热重载生效。
+  - **`vps-do` 边缘侧**：`/etc/ssh/sshd_config.d/00-02-lzx-mcp-tunnel.conf` 放行 `PermitListen 127.0.0.1:18080 127.0.0.1:18082`；Nginx `/etc/nginx/sites-available/lzx-mcp` 新增 `upstream lzx_mcp_media`（`127.0.0.1:18082`）与 `location /m/`（`proxy_buffering off` / `proxy_request_buffering off` / `proxy_cache off` / 600s 超时），实现零写盘、零缓冲直通转发。
+  - **LZX 网关与守护侧（保持精确 8 工具预算）**：
+    - `gateway/media_pipeline.py` 将流式上限扩至 `100 MB` 并新增线程安全 10 分钟 TTL 内存令牌注册表 `EphemeralMediaRegistry` / `MEDIA_REGISTRY`（128-bit URL 安全随机令牌、上限 64 条 LRU 淘汰、自动清理临时转码代理文件且永不误删用户原文件）。
+    - `gateway/server.py` 新增 `/m/_ping` 媒体隧道健康探针与 `/m/{name}`（`GET`/`HEAD`）零落盘 `FileResponse` 流式端点，并在 `gateway_lifespan` 关闭时调用 `MEDIA_REGISTRY.cleanup_all()`。
+    - `gateway/core_tools.py` 将 `read_image_fast` 音视频分支切换为 `MEDIA_REGISTRY.register(...)` 秒级返回 `/m/<token>.<ext>`（`upload_ms=0.0`，`delivery='direct_media_stream'`）。
+    - `scripts/tunnel_supervisor.pyw` 新增独立守护线程 `_run_media_tunnel_loop` 启动第二个独立 `ssh.exe` 进程（`-R 127.0.0.1:18082:127.0.0.1:8765`），纳入统一 Win32 Job Object 与按端口隔离的孤儿清理，与主控隧道 `18080` 物理隔离 TCP 拥塞窗口。
+  - **验收结果**：扩展 `tests/test_v14_media.py`（全量本地单测 **50/50 PASS**）；经冷备重启网关与隧道后实测：LZX 与 `vps-do` 各自稳定运行两条独立 `ssh.exe`/`sshd` 进程（`18080` + `18082`），`/m/_ping` 返回 HTTP 200 `{"ok":true,"channel":"media"}`，`2026-07-25_01-22-00.mp4`（1.01 MB）0.0 ms 返回 `/m/` 短链，云端流式拉取 1,055,331 字节仅耗 **1.65 s**（TTFB 0.76 s，`vps-do` 磁盘零写入），原生音视频直读完整通过。
