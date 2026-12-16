@@ -27,6 +27,7 @@ ANSI_ESCAPE_RE = re.compile(
 )
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 RESIDUAL_OSC_TITLE_RE = re.compile(r"(?m)^0;[^\n]*(?:pwsh|powershell)(?:\.exe)?[^\n]*\n?", re.IGNORECASE)
+_INTERNAL_INIT_SENTINEL_RE = re.compile(r"__LZX_INIT_[0-9a-f]+__\n?")
 _INTERNAL_START_SENTINEL_RE = re.compile(r"__LZX_START_[0-9a-f]+__\n?")
 _INTERNAL_END_SENTINEL_RE = re.compile(
     r"__LZX_END_([0-9a-f]+)__:(-?\d*):(\d+):(.*?):__LZX_EOL_\1__\n?",
@@ -35,7 +36,7 @@ _INTERNAL_END_SENTINEL_RE = re.compile(
 
 
 def _strip_internal_sentinels(text: str) -> tuple[str, str | None]:
-    """Strip internal ConPTY start/end markers and return (cleaned_text, last_parsed_cwd)."""
+    """Strip internal ConPTY init/start/end markers and return (cleaned_text, last_parsed_cwd)."""
     parsed_cwd: str | None = None
     for m in _INTERNAL_END_SENTINEL_RE.finditer(text):
         cand = m.group(4).replace("\n", "").strip()
@@ -43,6 +44,7 @@ def _strip_internal_sentinels(text: str) -> tuple[str, str | None]:
             parsed_cwd = cand
     cleaned = _INTERNAL_END_SENTINEL_RE.sub("", text)
     cleaned = _INTERNAL_START_SENTINEL_RE.sub("", cleaned)
+    cleaned = _INTERNAL_INIT_SENTINEL_RE.sub("", cleaned)
     return cleaned.strip(), parsed_cwd
 
 # High-risk destructive command guardrails (read-only sc/netsh/reg query remain allowed)
@@ -87,6 +89,8 @@ _MAX_ACTIVE_CAPTURED_CHARS = 2 * 1024 * 1024
 _TRIM_ACTIVE_CAPTURED_KEEP = 1536 * 1024
 _END_MARKER_TAIL_SCAN_CHARS = 8192
 _CONCURRENT_LOCK_WAIT_SEC = 0.35
+_SPAWN_INIT_TIMEOUT_SEC = 10.0
+_SPAWN_MAX_ATTEMPTS = 2
 
 
 def _search_end_marker(
@@ -461,42 +465,60 @@ class ConPTYShellPool:
 
     async def _spawn_async(self, name: str, cwd: str | None = None) -> PersistentConPTYSession:
         target_cwd = cwd if cwd and Path(cwd).is_dir() else self.default_cwd
-        argv = [self.pwsh_path, "-NoLogo", "-NoProfile"]
-        proc = PtyProcess.spawn(argv, cwd=target_cwd, dimensions=(40, 512))
-        sess = PersistentConPTYSession(name=name, cwd=target_cwd, proc=proc)
-        sess.start_reader()
+        last_err = "unknown spawn error"
+        for attempt in range(1, _SPAWN_MAX_ATTEMPTS + 1):
+            # Execute bootstrap via -NoExit -EncodedCommand BEFORE entering interactive mode.
+            # This eliminates ConPTY startup stdin races with PSReadLine echo redraws and
+            # guarantees PSReadLine is disabled before the first prompt accepts input.
+            init_tok = secrets.token_hex(4)
+            init_sentinel = f"__LZX_INIT_{init_tok}__"
+            init_script = "\n".join(
+                [
+                    "Remove-Module PSReadLine -ErrorAction SilentlyContinue",
+                    "$ProgressPreference = 'SilentlyContinue'",
+                    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+                    "$OutputEncoding = [System.Text.Encoding]::UTF8",
+                    "function global:prompt { ' ' }",
+                    f"Write-Output ('__LZX_INIT_' + '{init_tok}__')",
+                ]
+            )
+            init_ec = base64.b64encode(init_script.encode("utf-16-le")).decode("ascii")
+            argv = [self.pwsh_path, "-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand", init_ec]
+            proc = await asyncio.to_thread(PtyProcess.spawn, argv, cwd=target_cwd, dimensions=(40, 512))
+            sess = PersistentConPTYSession(name=name, cwd=target_cwd, proc=proc)
+            sess.start_reader()
 
-        # Disable PSReadLine echo redraws, force UTF-8, silence prompt, and wait for init sentinel
-        init_tok = secrets.token_hex(4)
-        init_sentinel = f"__LZX_INIT_{init_tok}__"
-        init_script = "\n".join(
-            [
-                "Remove-Module PSReadLine -ErrorAction SilentlyContinue",
-                "$ProgressPreference = 'SilentlyContinue'",
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
-                "$OutputEncoding = [System.Text.Encoding]::UTF8",
-                "function global:prompt { ' ' }",
-                f"Write-Output ('__LZX_INIT_' + '{init_tok}__')",
-            ]
-        )
-        init_b64 = base64.b64encode(init_script.encode("utf-8")).decode("ascii")
-        proc.write(
-            f". ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{init_b64}'))))\r\n"
-        )
-        init_buf = ""
-        init_deadline = time.perf_counter() + 4.0
-        while time.perf_counter() < init_deadline:
-            chunk = sess.drain_buffer()
-            if chunk:
-                init_buf += chunk
-                if init_sentinel in strip_ansi(init_buf):
+            init_buf = ""
+            init_ok = False
+            init_deadline = time.perf_counter() + _SPAWN_INIT_TIMEOUT_SEC
+            while time.perf_counter() < init_deadline:
+                if sess._closed or not proc.isalive():
                     break
-            await asyncio.sleep(0.03)
-        await asyncio.sleep(0.05)
-        sess.drain_buffer()
-        self._sessions[name] = sess
-        return sess
+                chunk = sess.drain_buffer()
+                if chunk:
+                    init_buf += chunk
+                    if init_sentinel in strip_ansi(init_buf):
+                        init_ok = True
+                        break
+                await asyncio.sleep(0.03)
+
+            if init_ok:
+                await asyncio.sleep(0.05)
+                sess.drain_buffer()
+                self._sessions[name] = sess
+                return sess
+
+            alive = proc.isalive()
+            sess.close()
+            last_err = (
+                f"ConPTY session '{name}' did not emit init sentinel within "
+                f"{_SPAWN_INIT_TIMEOUT_SEC:.1f}s (attempt {attempt}/{_SPAWN_MAX_ATTEMPTS}, alive={alive})"
+            )
+            if attempt < _SPAWN_MAX_ATTEMPTS:
+                await asyncio.sleep(0.15)
+
+        raise RuntimeError(last_err)
 
     async def get_or_create(self, name: str, cwd: str | None = None, reset: bool = False) -> PersistentConPTYSession:
         async with self._pool_lock:
@@ -544,7 +566,14 @@ class ConPTYShellPool:
                 return {"ok": False, "session": session, "error": blocked}
 
         timeout_sec = max(1.0, min(float(timeout_sec), self.max_timeout_sec))
-        sess = await self.get_or_create(session, cwd=cwd, reset=reset)
+        try:
+            sess = await self.get_or_create(session, cwd=cwd, reset=reset)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "session": session,
+                "error": f"Failed to initialize shell session '{session}': {exc}",
+            }
 
         # Lock-free concurrent Ctrl+C: interrupt an in-flight command immediately instead of waiting on sess._lock
         if interrupt and sess._lock.locked():

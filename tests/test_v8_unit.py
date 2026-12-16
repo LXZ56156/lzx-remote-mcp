@@ -1643,6 +1643,51 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             self.assertIn("session_not_found", report_txt)
             self.assertIn("busy @ shell_run", report_txt)
 
+    def test_v17_concurrent_conpty_encoded_init_and_fail_clean(self) -> None:
+        from gateway.shell_pool import ConPTYShellPool, _strip_internal_sentinels
+
+        # 1. _strip_internal_sentinels also strips any leaked __LZX_INIT_* markers
+        cleaned, _ = _strip_internal_sentinels("__LZX_INIT_deadbeef__\nhello\n__LZX_INIT_1234abcd__\n")
+        self.assertEqual(cleaned, "hello")
+
+        # 2. Concurrent cold spawns of multiple distinct sessions (s1..s4) succeed cleanly
+        #    with PSReadLine disabled and zero __LZX_INIT_* leakage.
+        pool = ConPTYShellPool(idle_timeout_sec=60.0)
+
+        async def _run_concurrent() -> None:
+            results = await asyncio.gather(
+                *[
+                    pool.run(
+                        f"Write-Output ('OK_{i}_PSR=' + [bool](Get-Module PSReadLine))",
+                        session=f"ut_v17_c{i}",
+                        timeout_sec=15.0,
+                    )
+                    for i in range(4)
+                ]
+            )
+            for i, r in enumerate(results):
+                self.assertTrue(r.get("ok"), f"session ut_v17_c{i} failed: {r}")
+                out = r.get("output", "")
+                self.assertIn(f"OK_{i}_PSR=False", out, r)
+                self.assertNotIn("__LZX_INIT_", out, r)
+            for i in range(4):
+                await pool.run("", session=f"ut_v17_c{i}", close=True)
+
+            # 3. Failed _spawn_async returns structured ok=False error and never caches a broken session
+            async def _failing_spawn(name: str, cwd: str | None = None):
+                raise RuntimeError(f"simulated init timeout for {name}")
+
+            pool._spawn_async = _failing_spawn  # type: ignore[method-assign]
+            r_fail = await pool.run("Write-Output 'hi'", session="ut_v17_bad", timeout_sec=5.0)
+            self.assertFalse(r_fail.get("ok"), r_fail)
+            self.assertIn("simulated init timeout", r_fail.get("error", ""))
+            self.assertNotIn("ut_v17_bad", pool._sessions)
+
+        try:
+            asyncio.run(_run_concurrent())
+        finally:
+            pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()
