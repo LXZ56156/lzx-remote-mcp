@@ -565,7 +565,9 @@ class ConPTYShellPool:
             if blocked:
                 return {"ok": False, "session": session, "error": blocked}
 
+        call_started_at = time.perf_counter()
         timeout_sec = max(1.0, min(float(timeout_sec), self.max_timeout_sec))
+        call_deadline = call_started_at + timeout_sec
         try:
             sess = await self.get_or_create(session, cwd=cwd, reset=reset)
         except Exception as exc:
@@ -653,7 +655,7 @@ class ConPTYShellPool:
                     }
                 # Write raw stdin directly to an interactive process (python -i, gdb, ssh, y/n prompts)
                 sess.proc.write(command + "\r\n")
-                wait_window = min(timeout_sec, 30.0)
+                wait_window = min(max(1.0, call_deadline - time.perf_counter()), 30.0)
                 deadline = time.perf_counter() + wait_window
                 raw_delta = ""
                 last_data_at: float | None = None
@@ -763,7 +765,7 @@ class ConPTYShellPool:
 
             if not command.strip():
                 # Poll pending background output and detect completion of active timed-out command
-                poll_wait = min(timeout_sec, 5.0)
+                poll_wait = min(max(1.0, call_deadline - time.perf_counter()), 5.0)
                 poll_deadline = time.perf_counter() + poll_wait
                 if sess.active_token and sess.active_end_re and sess.active_start_marker:
                     first_check = True
@@ -953,7 +955,10 @@ class ConPTYShellPool:
 
             sess.proc.write(full_line)
 
-            deadline = time.perf_counter() + timeout_sec
+            # Enforce total wall-clock budget (including cold ConPTY spawn / lock wait)
+            # while guaranteeing at least 1.0s of command execution window.
+            exec_remaining = max(1.0, call_deadline - time.perf_counter())
+            deadline = time.perf_counter() + exec_remaining
             end_re = re.compile(
                 rf"{re.escape(end_marker)}:(-?\d*):(\d+):(.*?):{re.escape(eol_marker)}",
                 re.DOTALL,

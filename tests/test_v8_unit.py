@@ -1381,8 +1381,8 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
         from gateway.config import SHELL_MAX_TIMEOUT_SEC
         from gateway.shell_pool import ConPTYShellPool, PersistentConPTYSession, _search_end_marker
 
-        # 1. Default max timeout cap is <= 25s
-        self.assertLessEqual(SHELL_MAX_TIMEOUT_SEC, 25.0)
+        # 1. Default max timeout cap is <= 18s (safe margin under Gemini 20s hard timeout)
+        self.assertLessEqual(SHELL_MAX_TIMEOUT_SEC, 18.0)
         self.assertGreaterEqual(SHELL_MAX_TIMEOUT_SEC, 15.0)
 
         # 2. Tail-window end marker search matches accurately on >1MB output with exact index
@@ -1455,13 +1455,14 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(r_first["ok"], r_first)
             self.assertIn("first_done", r_first["output"])
 
-            # Verify max_timeout_sec cap (requesting 60s on a pool capped at 5s times out around 5s)
+            # Verify total wall-clock max_timeout_sec cap (including cold ConPTY spawn):
+            # requesting 60s on a pool capped at 5s must stay bounded around 5s total, not spawn + 5s.
             t_cap = time.perf_counter()
             r_cap = await pool.run("Start-Sleep -Seconds 10", session="ut_v15_cap", timeout_sec=60.0)
             cap_elapsed = time.perf_counter() - t_cap
             self.assertFalse(r_cap["ok"], r_cap)
             self.assertTrue(r_cap.get("timed_out"), r_cap)
-            self.assertLess(cap_elapsed, 9.0, f"Expected timeout cap around 5s, got {cap_elapsed:.2f}s")
+            self.assertLess(cap_elapsed, 6.2, f"Expected total wall-clock cap around 5s (incl. cold spawn), got {cap_elapsed:.2f}s")
             await pool.run("", session="ut_v15_cap", close=True)
             await pool.run("", session="ut_v15_busy", close=True)
 

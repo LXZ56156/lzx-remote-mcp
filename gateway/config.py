@@ -21,7 +21,7 @@ LISTEN_PORT = int(os.environ.get("LZX_MCP_PORT", "8765"))
 SERENA_IDLE_TIMEOUT_SEC = float(os.environ.get("LZX_SERENA_IDLE_SEC", "900"))
 MCP_SESSION_IDLE_TIMEOUT_SEC = float(os.environ.get("LZX_MCP_SESSION_IDLE_SEC", "28800"))
 CONPTY_IDLE_TIMEOUT_SEC = float(os.environ.get("LZX_CONPTY_IDLE_SEC", "1800"))
-SHELL_MAX_TIMEOUT_SEC = float(os.environ.get("LZX_SHELL_MAX_TIMEOUT_SEC", "25"))
+SHELL_MAX_TIMEOUT_SEC = float(os.environ.get("LZX_SHELL_MAX_TIMEOUT_SEC", "18"))
 
 
 @dataclass(frozen=True)
