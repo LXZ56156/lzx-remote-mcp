@@ -1,6 +1,6 @@
 # 项目进度跟踪（`lzx-remote-mcp`）
 
-最后更新：2026-12-13
+最后更新：2026-12-16
 
 ## 当前生产状态总览（V16 稳定封版 / v1.0 Freeze）
 
@@ -9,7 +9,7 @@
 | **公网入口 / 证书** | `https://lzx-mcp-hk.duckdns.org/mcp` → **`vps-do` (`24.199.121.61`)** Nginx TCP 443 HTTP/2（Let's Encrypt YE2 ECDSA P-256，有效期至 `2027-03-13`，`lzx-mcp-cert-renew.timer` 自动续签） |
 | **隧道与媒体链路** | OpenSSH `vps-do-mcp`（受限用户 `lzx-mcp-tunnel`，经本机 `127.0.0.1:7897` HTTP CONNECT + Clash `MCP防自环出口` fallback `['自建-HK-Zgo-HY2', 'DIRECT']`），独立双 TCP 隧道：主控 `-R 18080` + 图床 `-L 18081`、媒体流 `-R 18082`（`/m/` 零落盘直出上限 100 MB） |
 | **工具预算 / 子系统** | 精确 **8** 顶层工具（5 直通 + 3 声明式路由），收纳 **53** 子工具：`codex-browser`(16) + `codex-cua`(14) + 懒加载 `Serena`(23) |
-| **守护与自愈** | 无窗口 `pythonw.exe` 计划任务 + Win32 `KILL_ON_JOB_CLOSE\|BREAKAWAY_OK` Job Object（支持 `shell_run(detach=True)` 独立脱离长任务）+ Streamable HTTP 8h 会话保活 + ConPTY 运行中会话防误杀 + 同会话并发快速 `busy` 与 25s 单次超时封顶 + 真实网页端全链路错误遥测（`logs/errors.jsonl` + `scripts/error_report.py`）+ 隧道活跃流量守卫看门狗 |
+| **守护与自愈** | 无窗口 `pythonw.exe` 计划任务 + Win32 `KILL_ON_JOB_CLOSE\|BREAKAWAY_OK` Job Object（支持 `shell_run(detach=True)` 独立脱离长任务）+ Streamable HTTP 8h 会话保活 + ConPTY 运行中会话防误杀 + 同会话并发快速 `busy` 与 18s 墙钟超时封顶（含冷启动 ConPTY spawn，commit `c3b8870`）+ 真实网页端全链路错误遥测（`logs/errors.jsonl` + `scripts/error_report.py`）+ 隧道活跃流量守卫看门狗 |
 | **回归验收基线** | 本地单元测试 **50/50 PASS** ｜ 公网 E2E **26/26 项（含 `/m/_ping`）** ｜ 双隧道 `status.ps1` + 22.85 MB 并发压测全绿 |
 | **代码仓库** | 公开 GitHub 仓库 `https://github.com/LXZ56156/lzx-remote-mcp`（`main...origin/main`，已审无 `.secrets/` 历史残留） |
 | **维护模式** | **稳定封版（v1.0 Freeze）**——停止主动找茬式重构，转为真实使用痛点驱动维护 |

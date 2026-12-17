@@ -16,6 +16,7 @@ from gateway.media_pipeline import (
     MEDIA_REGISTRY,
     UPLOAD_MAX_BYTES,
     EphemeralMediaRegistry,
+    is_media_file,
     prepare_media_for_upload,
 )
 from gateway.shell_pool import ConPTYShellPool
@@ -190,6 +191,40 @@ class TestV14MediaPipeline(unittest.TestCase):
             reg.cleanup_all()
             self.assertFalse(tmp2.exists())
             self.assertTrue(orig.exists())
+
+    def test_ts_extension_disambiguation(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="lzx_v14_ts_") as td:
+                td_path = Path(td)
+                ts_code = td_path / "index.ts"
+                ts_code.write_text("export const config = { port: 3000 };\n", encoding="utf-8")
+
+                mpeg_ts = td_path / "stream.ts"
+                packet = bytes([0x47, 0x40, 0x00, 0x10]) + bytes(184)
+                mpeg_ts.write_bytes(packet * 3)
+
+                self.assertFalse(is_media_file(ts_code))
+                self.assertTrue(is_media_file(mpeg_ts))
+
+                mcp = FastMCP("test-ts-disambiguation")
+                pool = ConPTYShellPool()
+                pipe = ImagePipeline(public_base_url="https://example.invalid", upload_token="tok")
+                register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+                try:
+                    res_code = await mcp.call_tool("read_file", {"path": str(ts_code)})
+                    payload_code = json.loads(res_code.content[0].text)
+                    self.assertTrue(payload_code["ok"])
+                    self.assertIn("export const config", payload_code["content"])
+
+                    res_video = await mcp.call_tool("read_file", {"path": str(mpeg_ts)})
+                    payload_video = json.loads(res_video.content[0].text)
+                    self.assertFalse(payload_video["ok"])
+                    self.assertIn("read_image_fast", payload_video["error"])
+                finally:
+                    await pipe.aclose()
+                    pool.close_all()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

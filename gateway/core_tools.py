@@ -26,7 +26,7 @@ from PIL import Image, ImageGrab, ImageOps
 
 from .config import PUBLIC_BASE_URL, SECRETS_DIR, find_pwsh
 from .image_middleware import ImagePipeline
-from .media_pipeline import MEDIA_EXTENSIONS, MEDIA_REGISTRY, prepare_media_for_upload
+from .media_pipeline import MEDIA_REGISTRY, is_media_file, prepare_media_for_upload
 from .shell_pool import ConPTYShellPool, spawn_detached_command, truncate_output
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif"}
@@ -1313,7 +1313,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
         The 'default' session is automatically isolated per conversation; pass a custom session name to share across conversations.
         For concurrent commands in the same conversation, pass distinct session names (e.g. session='s2')—concurrent calls to the same busy session fail fast with busy=True instead of hanging.
         For large directory file/content searches, prefer search_files (built-in ignore rules and result caps) over running raw rg/Get-ChildItem here.
-        Single-call wait timeout defaults to 15s and is capped at 25s (longer commands return timed_out=True, still_running=True for polling).
+        Single-call wait timeout defaults to 15s and is capped at 18s total wall-clock including cold start (longer commands return timed_out=True, still_running=True for polling).
         Supports multi-line scripts, quotes, and here-strings cleanly.
         Pass command='' to poll output/completion of a still-running command (waits up to 5s per poll), raw_stdin=True to feed raw input
         to an interactive REPL/prompt (e.g. python -i, gdb, ssh, y/n), interrupt=True to send Ctrl+C
@@ -1506,7 +1506,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 "path": str(p),
                 "error": f"'{p.name}' is an image ({fsize/1024:.1f} KB). Call read_image_fast(path='{p}') for 100x faster WebP + short-URL viewing.",
             }
-        if ext in MEDIA_EXTENSIONS:
+        if await asyncio.to_thread(is_media_file, p):
             fsize = await asyncio.to_thread(lambda: p.stat().st_size)
             return {
                 "ok": False,
@@ -2243,7 +2243,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
                 label = "screen(all)" if all_screens else "screen"
             else:
                 p = Path(path).expanduser()
-                if p.suffix.lower() in MEDIA_EXTENSIONS:
+                if await asyncio.to_thread(is_media_file, p):
                     if _is_blocked_secret_path(p):
                         return ToolResult(
                             content=[TextContent(type="text", text="Access denied: .secrets directory is protected by LZX security policy.")],

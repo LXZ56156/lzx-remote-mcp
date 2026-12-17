@@ -13,9 +13,36 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".mts", ".m2ts"}
+AMBIGUOUS_VIDEO_EXTENSIONS = {".ts"}
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac", ".opus"}
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+
+
+def is_mpeg_ts_file(path: Path) -> bool:
+    """Detect MPEG-TS binary stream (.ts) without false-positiving on TypeScript source files."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(564)
+    except OSError:
+        return False
+    if len(head) < 188 or head[0] != 0x47:
+        return False
+    if len(head) >= 376 and head[188] != 0x47:
+        return False
+    if len(head) >= 564 and head[376] != 0x47:
+        return False
+    return b"\x00" in head
+
+
+def is_media_file(path: Path) -> bool:
+    """Return True if path is a supported audio/video file (disambiguating .ts)."""
+    ext = path.suffix.lower()
+    if ext in MEDIA_EXTENSIONS:
+        return True
+    if ext in AMBIGUOUS_VIDEO_EXTENSIONS:
+        return is_mpeg_ts_file(path)
+    return False
 
 DIRECT_UPLOAD_EXTS = {".mp4", ".m4a", ".mp3", ".wav", ".webm"}
 PASSTHROUGH_MAX_BYTES = 12 * 1024 * 1024  # 12 MB
