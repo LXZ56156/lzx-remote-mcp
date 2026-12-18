@@ -1689,6 +1689,115 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
         finally:
             pool.close_all()
 
+    def test_v18_cross_sid_default_interrupt_clears_timed_out_session(self) -> None:
+        from fastmcp import FastMCP
+        from gateway.core_tools import register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.shell_pool import ConPTYShellPool, PersistentConPTYSession
+
+        class _FakeReq:
+            def __init__(self, headers: dict[str, str]) -> None:
+                self.headers = headers
+
+        class _FakeReqCtx:
+            def __init__(self, headers: dict[str, str]) -> None:
+                self.request = _FakeReq(headers)
+                self.session = None
+
+        class _FakeCtx:
+            def __init__(self, sid: str) -> None:
+                self.request_context = _FakeReqCtx({"mcp-session-id": sid})
+                self.session_id = sid
+
+            async def report_progress(self, *args, **kwargs) -> None:
+                return None
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.writes: list[str] = []
+
+            def isalive(self) -> bool:
+                return True
+
+            def write(self, data: str) -> None:
+                self.writes.append(data)
+
+            def read(self, size: int = 4096) -> str:
+                return ""
+
+            def close(self, force: bool = False) -> None:
+                return None
+
+        # 1. Pure resolution guard: single busy other default__* redirects; two busy others do NOT hijack
+        unit_pool = ConPTYShellPool(idle_timeout_sec=60.0)
+        s_a = PersistentConPTYSession(name="default__sidA11111111", cwd="C:\\", proc=_FakeProc())
+        s_b = PersistentConPTYSession(name="default__sidB22222222", cwd="C:\\", proc=_FakeProc())
+        s_a.active_token = "tok_a"
+        unit_pool._sessions[s_a.name] = s_a
+        self.assertEqual(
+            unit_pool.resolve_default_interrupt_target("default__sidC33333333"),
+            s_a.name,
+        )
+        s_b.active_token = "tok_b"
+        unit_pool._sessions[s_b.name] = s_b
+        self.assertEqual(
+            unit_pool.resolve_default_interrupt_target("default__sidC33333333"),
+            "default__sidC33333333",
+        )
+        unit_pool.close_all()
+
+        # 2. Live ConPTY regression: ctx_a times out on session='default',
+        #    ctx_b calls interrupt=True on session='default' (rotated Mcp-Session-Id),
+        #    and ctx_a's next command succeeds without busy=True.
+        mcp = FastMCP("ut-v18-cross-sid-int")
+        pool = ConPTYShellPool(idle_timeout_sec=60.0)
+        pipe = ImagePipeline(public_base_url="https://example.test", upload_token="tok")
+        ctx_a = _FakeCtx("aaaa1111bbbb2222")
+        ctx_b = _FakeCtx("cccc3333dddd4444")
+
+        async def _run_regression() -> None:
+            register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+            shell_tool = await mcp.get_tool("shell_run")
+            fn = shell_tool.fn
+
+            r_to = await fn(
+                command="Start-Sleep -Seconds 30",
+                session="default",
+                timeout_sec=1.0,
+                ctx=ctx_a,
+            )
+            self.assertFalse(r_to.get("ok"), r_to)
+            self.assertTrue(r_to.get("timed_out"), r_to)
+            self.assertIn("default__aaaa1111bbbb", pool.status()["busy_sessions"])
+
+            r_int = await fn(
+                command="",
+                session="default",
+                interrupt=True,
+                ctx=ctx_b,
+            )
+            self.assertTrue(r_int.get("ok"), r_int)
+            self.assertTrue(r_int.get("interrupted"), r_int)
+            self.assertEqual(r_int.get("session"), "default")
+            self.assertNotIn("default__aaaa1111bbbb", pool.status()["busy_sessions"])
+            self.assertNotIn("default__cccc3333dddd", pool.status()["session_names"])
+
+            r_after = await fn(
+                command="Write-Output 'recovered_ok'",
+                session="default",
+                timeout_sec=10.0,
+                ctx=ctx_a,
+            )
+            self.assertTrue(r_after.get("ok"), r_after)
+            self.assertFalse(r_after.get("busy", False), r_after)
+            self.assertIn("recovered_ok", r_after.get("output", ""), r_after)
+
+        try:
+            asyncio.run(_run_regression())
+        finally:
+            asyncio.run(pipe.aclose())
+            pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

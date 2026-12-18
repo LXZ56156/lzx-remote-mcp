@@ -1331,6 +1331,8 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             )
 
         pool_session = _resolve_shell_session_key(session, ctx)
+        if interrupt and pool_session.startswith("default__"):
+            pool_session = shell_pool.resolve_default_interrupt_target(pool_session)
 
         async def _on_progress(progress: float, total: float, message: str) -> None:
             if ctx is not None:

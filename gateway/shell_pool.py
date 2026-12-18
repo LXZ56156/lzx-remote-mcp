@@ -463,6 +463,29 @@ class ConPTYShellPool:
             "reclaim_count": self._reclaim_count,
         }
 
+    def resolve_default_interrupt_target(self, preferred_session: str) -> str:
+        """Fallback for rotated Mcp-Session-Id headers (e.g. Gemini Web connection pools):
+        if interrupt=True targets an idle/missing default__* session while exactly one other
+        alive default__* session is busy (e.g. after a timeout), route the Ctrl+C there."""
+        if not preferred_session.startswith("default__"):
+            return preferred_session
+        preferred = self._sessions.get(preferred_session)
+        if preferred is not None and preferred.proc.isalive() and (
+            preferred._lock.locked() or preferred.active_token is not None
+        ):
+            return preferred_session
+        busy_others = [
+            name
+            for name, sess in self._sessions.items()
+            if name != preferred_session
+            and name.startswith("default__")
+            and sess.proc.isalive()
+            and (sess._lock.locked() or sess.active_token is not None)
+        ]
+        if len(busy_others) == 1:
+            return busy_others[0]
+        return preferred_session
+
     async def _spawn_async(self, name: str, cwd: str | None = None) -> PersistentConPTYSession:
         target_cwd = cwd if cwd and Path(cwd).is_dir() else self.default_cwd
         last_err = "unknown spawn error"
