@@ -1798,6 +1798,65 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
             asyncio.run(pipe.aclose())
             pool.close_all()
 
+    def test_v19_conpty_disables_pagers_for_git_log(self) -> None:
+        from gateway.config import PROJECT_ROOT
+        from gateway.shell_pool import ConPTYShellPool
+
+        pool = ConPTYShellPool(idle_timeout_sec=60.0)
+
+        async def _run_check() -> None:
+            r_env = await pool.run(
+                "Write-Output \"GIT_PAGER=$env:GIT_PAGER|PAGER=$env:PAGER|SYSTEMD_PAGER=$env:SYSTEMD_PAGER|LESS=$env:LESS\"",
+                session="ut_v19_pager",
+                timeout_sec=10.0,
+            )
+            self.assertTrue(r_env.get("ok"), r_env)
+            self.assertEqual(
+                r_env.get("output", "").strip(),
+                "GIT_PAGER=cat|PAGER=cat|SYSTEMD_PAGER=cat|LESS=-FRX",
+            )
+
+            # Plain `git log` without --no-pager must return immediately without hanging in `less`.
+            r_log = await pool.run(
+                "git log -n 5 --oneline",
+                session="ut_v19_pager",
+                cwd=str(PROJECT_ROOT),
+                timeout_sec=10.0,
+            )
+            self.assertTrue(r_log.get("ok"), r_log)
+            self.assertFalse(r_log.get("timed_out", False), r_log)
+            self.assertEqual(r_log.get("exit_code"), 0, r_log)
+            self.assertTrue(r_log.get("output", "").strip(), r_log)
+
+            # Interactive REPL (python -i + raw_stdin) must still work cleanly.
+            r_repl = await pool.run(
+                "python -i -q",
+                session="ut_v19_pager",
+                timeout_sec=2.0,
+            )
+            self.assertTrue(r_repl.get("timed_out"), r_repl)
+            r_expr = await pool.run(
+                "print(40 + 2)",
+                session="ut_v19_pager",
+                raw_stdin=True,
+                timeout_sec=5.0,
+            )
+            self.assertTrue(r_expr.get("ok"), r_expr)
+            self.assertIn("42", r_expr.get("output", ""), r_expr)
+            r_exit = await pool.run(
+                "exit()",
+                session="ut_v19_pager",
+                raw_stdin=True,
+                timeout_sec=5.0,
+            )
+            self.assertTrue(r_exit.get("ok"), r_exit)
+            self.assertFalse(r_exit.get("running", True), r_exit)
+
+        try:
+            asyncio.run(_run_check())
+        finally:
+            pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

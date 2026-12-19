@@ -499,6 +499,10 @@ class ConPTYShellPool:
                 [
                     "Remove-Module PSReadLine -ErrorAction SilentlyContinue",
                     "$ProgressPreference = 'SilentlyContinue'",
+                    "$env:GIT_PAGER = 'cat'",
+                    "$env:PAGER = 'cat'",
+                    "$env:SYSTEMD_PAGER = 'cat'",
+                    "$env:LESS = '-FRX'",
                     "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
                     "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
                     "$OutputEncoding = [System.Text.Encoding]::UTF8",
