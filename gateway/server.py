@@ -414,6 +414,19 @@ def _extract_tool_error(result: Any) -> tuple[bool, str, str]:
     return True, kind, msg
 
 
+def _classify_tool_error_kind(err_kind: str) -> str:
+    """Bucket granular tool error_kind strings into coarse /healthz categories."""
+    if not err_kind:
+        return "logical_error"
+    if err_kind.startswith("exception:"):
+        return "gateway_exception"
+    if err_kind.startswith("exit_"):
+        return "caller_exit"
+    if err_kind in ("timed_out", "busy", "exited", "interrupted"):
+        return err_kind
+    return err_kind
+
+
 def _result_is_logical_error(result: Any) -> bool:
     is_err, _, _ = _extract_tool_error(result)
     return is_err
@@ -644,10 +657,12 @@ class _GatewayActivityMiddleware(Middleware):
         recent_calls: deque[dict[str, Any]],
         audit_logger: logging.Logger | None = None,
         on_error: Any | None = None,
+        tool_error_kinds: dict[str, dict[str, int]] | None = None,
     ) -> None:
         self._on_activity = on_activity
         self._tool_counts = tool_counts
         self._tool_error_counts = tool_error_counts
+        self._tool_error_kinds = tool_error_kinds if tool_error_kinds is not None else {}
         self._tool_latency = tool_latency
         self._error_counter = error_counter
         self._recent_calls = recent_calls
@@ -688,6 +703,9 @@ class _GatewayActivityMiddleware(Middleware):
                 ok = False
                 self._error_counter[0] += 1
                 self._tool_error_counts[name] = self._tool_error_counts.get(name, 0) + 1
+                bucket = _classify_tool_error_kind(err_kind)
+                kind_map = self._tool_error_kinds.setdefault(name, {})
+                kind_map[bucket] = kind_map.get(bucket, 0) + 1
             return result
         except Exception as exc:
             ok = False
@@ -696,6 +714,9 @@ class _GatewayActivityMiddleware(Middleware):
             err_msg = err_msg[:240]
             self._error_counter[0] += 1
             self._tool_error_counts[name] = self._tool_error_counts.get(name, 0) + 1
+            bucket = _classify_tool_error_kind(err_kind)
+            kind_map = self._tool_error_kinds.setdefault(name, {})
+            kind_map[bucket] = kind_map.get(bucket, 0) + 1
             raise
         finally:
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -781,6 +802,7 @@ def build_gateway() -> FastMCP:
     last_gateway_activity_at: float = gateway_started_at
     tool_call_counts: dict[str, int] = {}
     tool_error_counts: dict[str, int] = {}
+    tool_error_kinds: dict[str, dict[str, int]] = {}
     tool_latency_stats: dict[str, dict[str, float]] = {}
     tool_error_counter: list[int] = [0]
     recent_tool_calls: deque[dict[str, Any]] = deque(maxlen=100)
@@ -938,6 +960,7 @@ def build_gateway() -> FastMCP:
                 recent_tool_calls,
                 audit_logger=_create_audit_logger(),
                 on_error=_record_error_event,
+                tool_error_kinds=tool_error_kinds,
             ),
             ImageOptimizationMiddleware(image_pipeline),
         ],
@@ -1299,6 +1322,7 @@ def build_gateway() -> FastMCP:
             "tool_errors_total": tool_error_counter[0],
             "tool_call_counts": dict(tool_call_counts),
             "tool_error_counts": dict(tool_error_counts),
+            "tool_error_kinds": {k: dict(v) for k, v in tool_error_kinds.items()},
             "tool_latency_ms": latency_summary,
             "core_tools": get_core_tools_stats(),
             "subsystems": mounted_subsystems,

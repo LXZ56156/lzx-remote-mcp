@@ -656,7 +656,7 @@ def _extract_code_outline(path: Path, max_chars: int) -> dict[str, Any]:
     symbols: list[dict[str, Any]] = []
     formatted_lines: list[str] = []
 
-    if ext == ".py":
+    if ext in (".py", ".pyw"):
         try:
             tree = ast.parse(text, filename=str(path))
         except SyntaxError as exc:
@@ -737,7 +737,7 @@ def _extract_code_outline(path: Path, max_chars: int) -> dict[str, Any]:
         return {
             "ok": False,
             "path": str(path),
-            "error": f"Outline mode supports .py/.ts/.tsx/.js/.jsx/.mjs/.go/.rs/.ps1/.c/.h/.cpp/.hpp/.md (got '{ext}'). Read with start_line/max_lines instead.",
+            "error": f"Outline mode supports .py/.pyw/.ts/.tsx/.js/.jsx/.mjs/.go/.rs/.ps1/.c/.h/.cpp/.hpp/.md (got '{ext}'). Read with start_line/max_lines instead.",
         }
 
     outline_text, truncated = truncate_output("\n".join(formatted_lines), max_chars)
@@ -1331,7 +1331,10 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
             )
 
         pool_session = _resolve_shell_session_key(session, ctx)
-        if interrupt and pool_session.startswith("default__"):
+        if (
+            pool_session.startswith("default__")
+            and (interrupt or (not command.strip() and not reset and not close and not raw_stdin))
+        ):
             pool_session = shell_pool.resolve_default_interrupt_target(pool_session)
 
         async def _on_progress(progress: float, total: float, message: str) -> None:
@@ -1558,7 +1561,7 @@ def register_core_tools(mcp: FastMCP, *, shell_pool: ConPTYShellPool, image_pipe
     ) -> dict[str, Any]:
         """All-in-one local reader: text files (line numbers, pagination, streaming for >1MB files,
         start_line < 0 reverse tail), outline=True lightweight AST/regex code skeleton (<5ms without LSP,
-        supports .py/.ts/.js/.go/.rs/.ps1/.c/.h/.cpp/.hpp/.md), multi-file batch reading via paths=[...],
+        supports .py/.pyw/.ts/.js/.go/.rs/.ps1/.c/.h/.cpp/.hpp/.md), multi-file batch reading via paths=[...],
         recursive directory trees (pass a directory path with depth=1..6; auto-skips
         .git/node_modules/.venv/__pycache__/.secrets and includes git status + recent commits + docs_present),
         and paginated rich document extraction (.pdf pages, .docx blocks, .xlsx rows or '#Sheet!A1:D50' ranges).

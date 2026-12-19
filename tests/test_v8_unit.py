@@ -1857,6 +1857,140 @@ class TestV8CoreAndServer(unittest.IsolatedAsyncioTestCase):
         finally:
             pool.close_all()
 
+    def test_v20_error_kinds_pyw_outline_and_rotated_poll(self) -> None:
+        import importlib.util
+        import json
+        import tempfile
+        import time
+        from collections import deque
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from fastmcp import FastMCP
+        from fastmcp.tools import ToolResult
+        from mcp.types import TextContent
+
+        from gateway.core_tools import _extract_code_outline, register_core_tools
+        from gateway.image_middleware import ImagePipeline
+        from gateway.server import _GatewayActivityMiddleware, _classify_tool_error_kind
+        from gateway.shell_pool import ConPTYShellPool
+
+        # 1. tool_error_kinds classification + middleware aggregation
+        self.assertEqual(_classify_tool_error_kind("exit_1"), "caller_exit")
+        self.assertEqual(_classify_tool_error_kind("exit_128"), "caller_exit")
+        self.assertEqual(_classify_tool_error_kind("timed_out"), "timed_out")
+        self.assertEqual(_classify_tool_error_kind("busy"), "busy")
+        self.assertEqual(_classify_tool_error_kind("exception:RuntimeError"), "gateway_exception")
+
+        err_counts: dict[str, int] = {}
+        err_kinds: dict[str, dict[str, int]] = {}
+        mw = _GatewayActivityMiddleware(
+            on_activity=lambda: None,
+            tool_counts={},
+            tool_error_counts=err_counts,
+            tool_latency={},
+            error_counter=[0],
+            recent_calls=deque(maxlen=10),
+            tool_error_kinds=err_kinds,
+        )
+
+        async def _run_mw() -> None:
+            for payload in (
+                {"ok": False, "exit_code": 2},
+                {"ok": False, "timed_out": True},
+                {"ok": False, "busy": True},
+            ):
+                ctx = SimpleNamespace(message=SimpleNamespace(name="shell_run", arguments={"command": "x"}))
+                res = ToolResult(content=[TextContent(type="text", text=json.dumps(payload))], is_error=True)
+
+                async def _next(_c, r=res):
+                    return r
+
+                await mw.on_call_tool(ctx, _next)
+
+            ctx_exc = SimpleNamespace(message=SimpleNamespace(name="read_file", arguments={"path": "x"}))
+
+            async def _boom(_c):
+                raise RuntimeError("boom")
+
+            with self.assertRaises(RuntimeError):
+                await mw.on_call_tool(ctx_exc, _boom)
+
+        asyncio.run(_run_mw())
+        self.assertEqual(err_counts, {"shell_run": 3, "read_file": 1})
+        self.assertEqual(
+            err_kinds,
+            {
+                "shell_run": {"caller_exit": 1, "timed_out": 1, "busy": 1},
+                "read_file": {"gateway_exception": 1},
+            },
+        )
+
+        # 2. error_report.py filters web-other HTTP 404 scan noise by default
+        spec = importlib.util.spec_from_file_location(
+            "error_report_v20",
+            Path(__file__).resolve().parent.parent / "scripts" / "error_report.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            err_file = Path(td) / "errors.jsonl"
+            now = time.time()
+            rows = [
+                {"ts": now, "layer": "http", "source": "web-other", "status": 404, "error_kind": "http_404", "path": "/.git/config"},
+                {"ts": now, "layer": "http", "source": "web-other", "status": 500, "error_kind": "http_500", "path": "/mcp"},
+                {"ts": now, "layer": "tool", "source": "gemini-web", "tool": "shell_run", "error_kind": "timed_out"},
+            ]
+            err_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            default_evs = mod.load_error_events(err_file, hours=24.0, web_only=True, now_ts=now + 5)
+            self.assertEqual(len(default_evs), 2)
+            all_web_evs = mod.load_error_events(
+                err_file, hours=24.0, web_only=True, include_scan_404=True, now_ts=now + 5
+            )
+            self.assertEqual(len(all_web_evs), 3)
+
+        # 3. read_file(outline=True) parses .pyw via Python AST
+        pyw_path = Path(__file__).resolve().parent.parent / "scripts" / "tunnel_supervisor.pyw"
+        outline_res = _extract_code_outline(pyw_path, max_chars=8000)
+        self.assertTrue(outline_res.get("ok"), outline_res)
+        self.assertEqual(outline_res.get("mode"), "outline")
+        self.assertGreater(outline_res.get("symbol_count", 0), 0)
+
+        # 4. shell_run(command="", session="default") polls sole busy session across rotated Mcp-Session-Id
+        pool = ConPTYShellPool(idle_timeout_sec=60.0)
+        pipe = ImagePipeline(public_base_url="https://example.com", upload_base_url="", upload_token="t")
+        mcp = FastMCP(name="ut-v20-poll")
+        register_core_tools(mcp, shell_pool=pool, image_pipeline=pipe)
+        def _fake_ctx(sid: str):
+            req = SimpleNamespace(headers={"mcp-session-id": sid})
+            return SimpleNamespace(request_context=SimpleNamespace(request=req), report_progress=None)
+
+        async def _run_poll_rotation() -> None:
+            shell_tool = await mcp.get_tool("shell_run")
+            fn = shell_tool.fn
+            ctx_a = _fake_ctx("1111aaaa2222bbbb")
+            ctx_b = _fake_ctx("3333cccc4444dddd")
+            r_to = await fn(
+                command="Start-Sleep -Milliseconds 1200; Write-Output 'poll_rotated_done'",
+                session="default",
+                timeout_sec=0.5,
+                ctx=ctx_a,
+            )
+            self.assertFalse(r_to.get("ok"), r_to)
+            self.assertTrue(r_to.get("timed_out"), r_to)
+            r_poll = await fn(command="", session="default", ctx=ctx_b)
+            self.assertTrue(r_poll.get("ok"), r_poll)
+            self.assertEqual(r_poll.get("session"), "default")
+            self.assertIn("poll_rotated_done", r_poll.get("output", ""), r_poll)
+            self.assertNotIn("default__3333cccc4444", pool.status()["session_names"])
+
+        try:
+            asyncio.run(_run_poll_rotation())
+        finally:
+            asyncio.run(pipe.aclose())
+            pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

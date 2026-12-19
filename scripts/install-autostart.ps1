@@ -18,7 +18,7 @@ $tasks = @(
   @{
     Name = "LZX-RemoteMCP-Tunnel"
     Args = "`"$root\scripts\tunnel_supervisor.pyw`""
-    Desc = "LZX OpenSSH reverse tunnel to zgo-hk (127.0.0.1:18080 -> 127.0.0.1:8765, completely hidden via pythonw)"
+    Desc = "LZX OpenSSH dual independent tunnels to vps-do (control 18080/18081 + media 18082 -> 127.0.0.1:8765, completely hidden via pythonw)"
   }
 )
 

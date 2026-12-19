@@ -1,3 +1,5 @@
+# LEGACY FALLBACK: Single-tunnel PowerShell wrapper (-R 18080 + -L 18081 only, no media tunnel -R 18082 or watchdog).
+# Production autostart uses scripts/tunnel_supervisor.pyw (dual independent OpenSSH tunnels -> vps-do).
 $ErrorActionPreference = "Continue"
 $root = "D:\projects\lzx-remote-mcp"
 $logDir = Join-Path $root "logs"

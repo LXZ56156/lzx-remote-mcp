@@ -53,9 +53,9 @@ D:\projects\lzx-remote-mcp\
 │   └── server.py                    # 主入口、53 子工具缓存、steps 变量管线、8 工具全量活跃度与 /healthz RSS/调用遥测
 ├── tests/
 │   ├── test_v7_unit.py              # V7 核心逻辑本地单元测试套件（8/8 PASS）
-│   ├── test_v8_unit.py              # V8–V16 核心逻辑、稳定性、并发会话隔离与报错遥测回归测试套件（25/25 PASS）
+│   ├── test_v8_unit.py              # V8–V20 核心逻辑、稳定性、并发会话隔离与报错遥测回归测试套件（29/29）
 │   ├── test_v9_deep_sim.py          # V9–V10 安全/并发/边界与真机审计回归测试套件（15/15 PASS）
-│   └── test_v14_media.py            # V17–V18 原生音视频直传、零落盘 /m/ 注册表、切片代理与工具集成测试套件（2/2 PASS）
+│   └── test_v14_media.py            # V17–V18 原生音视频直传、零落盘 /m/ 注册表、切片代理与工具集成测试套件（3/3 PASS）
 ├── scripts/                         # 运维、自启与端到端验收脚本
 │   ├── install-autostart.ps1        # 注册无窗口 pythonw 计划任务（开机/登录自启）
 │   ├── uninstall-autostart.ps1      # 卸载计划任务
@@ -73,4 +73,4 @@ D:\projects\lzx-remote-mcp\
 - **复制 OAuth 授权口令（不回显）**：运行 `.\scripts\status.cmd -CopyPasscode`（或 `.\scripts\status.ps1 -CopyPasscode`）。
 - **Gemini 网页端接入**：打开 `https://gemini.google.com` → **Settings → Connected Apps → Custom apps**，填入 `https://lzx-mcp-hk.duckdns.org/mcp`，在授权确认页粘贴口令批准即可。
 - **公网全链路自检**：运行 `.\gateway\.venv\Scripts\python.exe .\scripts\e2e_verify.py`（25/25 项）。
-- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（50/50 项，0 警告，零污染 `logs/gateway.log`）。
+- **本地单元测试**：运行 `.\gateway\.venv\Scripts\python.exe -m unittest discover -s tests -v`（55 项，零污染 `logs/gateway.log`）。

@@ -20,6 +20,7 @@ def load_error_events(
     *,
     hours: float = 24.0,
     web_only: bool = True,
+    include_scan_404: bool = False,
     now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
     cutoff = (time.time() if now_ts is None else now_ts) - max(0.0, float(hours)) * 3600.0
@@ -49,6 +50,14 @@ def load_error_events(
                     if hours > 0 and ts < cutoff:
                         continue
                     if web_only and rec.get("source") not in WEB_SOURCES:
+                        continue
+                    if (
+                        web_only
+                        and not include_scan_404
+                        and rec.get("source") == "web-other"
+                        and rec.get("layer") == "http"
+                        and (rec.get("status") == 404 or rec.get("error_kind") == "http_404")
+                    ):
                         continue
                     events.append(rec)
         except OSError:
@@ -114,8 +123,19 @@ def build_summary(events: list[dict[str, Any]], *, recent: int = 10) -> dict[str
     }
 
 
-def format_report(summary: dict[str, Any], *, hours: float, web_only: bool) -> str:
-    scope_label = "gemini-web / web-other only" if web_only else "all sources (web + local + e2e)"
+def format_report(
+    summary: dict[str, Any],
+    *,
+    hours: float,
+    web_only: bool,
+    include_scan_404: bool = False,
+) -> str:
+    if not web_only:
+        scope_label = "all sources (web + local + e2e)"
+    elif include_scan_404:
+        scope_label = "gemini-web / web-other (incl. 404 scans)"
+    else:
+        scope_label = "gemini-web / web-other (excl. web-other 404 scans)"
     lines = [
         f"=== LZX Remote MCP Error Report (last {hours:g}h | {scope_label}) ===",
         f"Total errors: {summary['total']} | by_source={summary['by_source']} | by_layer={summary['by_layer']}",
@@ -153,17 +173,34 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Analyze LZX Remote MCP structured error logs (logs/errors.jsonl).")
     parser.add_argument("--hours", type=float, default=24.0, help="Lookback window in hours (0 = all time, default 24).")
     parser.add_argument("--all", action="store_true", help="Include local/e2e traffic in addition to real web traffic.")
+    parser.add_argument(
+        "--include-scan-404",
+        action="store_true",
+        help="Include public scanner web-other HTTP 404 noise when filtering web traffic.",
+    )
     parser.add_argument("--recent", type=int, default=10, help="Number of recent errors to display (default 10).")
     parser.add_argument("--log", type=Path, default=DEFAULT_LOG_PATH, help="Path to errors.jsonl.")
     parser.add_argument("--json", action="store_true", help="Output raw JSON summary.")
     args = parser.parse_args()
 
-    events = load_error_events(args.log, hours=args.hours, web_only=not args.all)
+    events = load_error_events(
+        args.log,
+        hours=args.hours,
+        web_only=not args.all,
+        include_scan_404=args.include_scan_404,
+    )
     summary = build_summary(events, recent=args.recent)
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
-        print(format_report(summary, hours=args.hours, web_only=not args.all))
+        print(
+            format_report(
+                summary,
+                hours=args.hours,
+                web_only=not args.all,
+                include_scan_404=args.include_scan_404,
+            )
+        )
     return 0
 
 
